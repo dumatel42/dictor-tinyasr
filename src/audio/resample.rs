@@ -1,6 +1,7 @@
 use std::f32::consts::PI;
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+const FILTER_RADIUS: usize = 12;
 
 /// Сводит многоканальный кадр сэмплов в моно (среднее арифметическое по каналам).
 pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
@@ -53,23 +54,18 @@ impl Resampler16k {
         let mono = downmix_to_mono(interleaved, channels);
         let level = compute_visual_level(&mono);
 
-        if mono.is_empty() || self.src_rate == TARGET_SAMPLE_RATE {
+        if mono.is_empty() {
+            return (Vec::new(), level);
+        }
+        if self.src_rate == TARGET_SAMPLE_RATE {
             return (mono, level);
         }
-        (self.resample(&mono, false), level)
-    }
 
-    pub fn finish(mut self) -> Vec<f32> {
-        self.resample(&[], true)
-    }
-
-    fn resample(&mut self, mono: &[f32], finishing: bool) -> Vec<f32> {
-        const RADIUS: isize = 12;
-        self.history.extend_from_slice(mono);
+        const RADIUS: isize = FILTER_RADIUS as isize;
+        self.history.extend_from_slice(&mono);
 
         let step = (self.src_rate as f64) / (TARGET_SAMPLE_RATE as f64);
-        let lookahead = if finishing { 0 } else { RADIUS };
-        let limit = (self.history.len() as f64) - (lookahead as f64);
+        let limit = (self.history.len() as f64) - (RADIUS as f64);
         let mut out = Vec::with_capacity(((mono.len() as f64) / step).ceil() as usize + 4);
 
         while self.cursor < limit {
@@ -111,7 +107,16 @@ impl Resampler16k {
             self.cursor -= discard as f64;
         }
 
-        out
+        (out, level)
+    }
+
+    pub fn finish(&mut self) -> Vec<f32> {
+        let Some(&last_sample) = self.history.last() else {
+            return Vec::new();
+        };
+        let (tail, _) = self.push(&[last_sample; FILTER_RADIUS], 1);
+        self.history.clear();
+        tail
     }
 }
 
@@ -147,8 +152,8 @@ mod tests {
             out.extend_from_slice(&part);
         }
 
-        // ~16000 сэмплов (за вычетом 12 сэмплов правого окна истории)
-        assert!(out.len() > 15_950 && out.len() <= 16_005);
+        out.extend_from_slice(&resampler.finish());
+        assert_eq!(out.len(), 16_000);
 
         // Проверяем, что синус 440 Гц сохранил амплитуду ~1.0 в середине сигнала
         let mid_peak = out[2000..14000]
@@ -166,14 +171,5 @@ mod tests {
         assert!(out.len() > 15_950 && out.len() <= 16_010);
         assert!(level > 0.9);
         assert!((out[8000] - 0.5).abs() < 0.01);
-    }
-
-    #[test]
-    fn finish_flushes_the_remaining_filter_window() {
-        let mut resampler = Resampler16k::new(48_000);
-        let (samples, _) = resampler.push(&[0.5; 960], 1);
-        let tail = resampler.finish();
-        assert_eq!(samples.len() + tail.len(), 320);
-        assert!(tail.iter().all(|sample| (*sample - 0.5).abs() < 1e-6));
     }
 }

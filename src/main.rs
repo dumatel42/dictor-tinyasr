@@ -33,8 +33,12 @@ fn main() {
     }
 
     let _instance_guard = match acquire_or_notify_existing() {
-        InstanceCheck::Primary(guard) => guard,
-        InstanceCheck::AlreadyRunning => return,
+        Ok(InstanceCheck::Primary(guard)) => guard,
+        Ok(InstanceCheck::AlreadyRunning) => return,
+        Err(error) => {
+            show_error_box(&error);
+            return;
+        }
     };
 
     let engine = match AsrEngine::load_embedded() {

@@ -18,13 +18,13 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC,
     SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, RegisterClassExW, SW_HIDE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -35,8 +35,10 @@ const OVERLAY_CLASS: &str = "TinyASRDesktopOverlayPill";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayPhase {
     Hidden,
+    Starting,
     Listening,
-    Finalizing(Option<&'static str>),
+    Finalizing,
+    Notice(String),
     Error(String),
 }
 
@@ -206,9 +208,7 @@ impl OverlayWindow {
 
     fn render_and_show(&self) {
         unsafe {
-            let mut cursor = POINT::default();
-            let _ = GetCursorPos(&mut cursor);
-            let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let hmon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -216,14 +216,19 @@ impl OverlayWindow {
             let _ = GetMonitorInfoW(hmon, &mut mi);
             let work = mi.rcWork;
 
-            let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
+            let mut dpi = 0;
+            let mut dpi_y = 0;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() {
+                dpi = GetDpiForWindow(self.hwnd).max(96);
+            }
+            let dpi = dpi as f32;
             let scale = dpi / 96.0;
 
-            let compact = !self.model.show_live_text
-                && !matches!(
-                    self.model.phase,
-                    OverlayPhase::Error(_) | OverlayPhase::Finalizing(Some(_))
-                );
+            let status_message = matches!(
+                self.model.phase,
+                OverlayPhase::Notice(_) | OverlayPhase::Error(_)
+            );
+            let compact = !self.model.show_live_text && !status_message;
             let (dip_w, dip_h) = if compact {
                 (210.0_f32, 48.0_f32)
             } else {
@@ -299,12 +304,14 @@ impl OverlayWindow {
                         b: 0.62,
                         a: 0.75,
                     },
-                    OverlayPhase::Finalizing(_) => D2D1_COLOR_F {
-                        r: 0.40,
-                        g: 0.65,
-                        b: 0.98,
-                        a: 0.75,
-                    },
+                    OverlayPhase::Starting | OverlayPhase::Finalizing | OverlayPhase::Notice(_) => {
+                        D2D1_COLOR_F {
+                            r: 0.40,
+                            g: 0.65,
+                            b: 0.98,
+                            a: 0.75,
+                        }
+                    }
                     OverlayPhase::Error(_) => D2D1_COLOR_F {
                         r: 0.90,
                         g: 0.35,
@@ -401,10 +408,13 @@ impl OverlayWindow {
                     };
 
                     let display = match &self.model.phase {
-                        OverlayPhase::Error(msg) => tail_chars(msg, 120),
-                        OverlayPhase::Finalizing(Some(reason)) => (*reason).into(),
-                        OverlayPhase::Finalizing(None)
-                            if self.model.live_text.trim().is_empty() =>
+                        OverlayPhase::Error(msg) | OverlayPhase::Notice(msg) => {
+                            tail_chars(msg, 120)
+                        }
+                        OverlayPhase::Starting => "Открываю микрофон...".to_string(),
+                        OverlayPhase::Finalizing
+                            if !self.model.show_live_text
+                                || self.model.live_text.trim().is_empty() =>
                         {
                             "Распознавание...".to_string()
                         }
@@ -417,8 +427,7 @@ impl OverlayWindow {
                         _ => tail_chars(&self.model.live_text, 125),
                     };
 
-                    let is_hint = self.model.live_text.trim().is_empty()
-                        && !matches!(self.model.phase, OverlayPhase::Error(_));
+                    let is_hint = self.model.live_text.trim().is_empty() && !status_message;
                     let fmt = if is_hint {
                         &self.hint_format
                     } else {

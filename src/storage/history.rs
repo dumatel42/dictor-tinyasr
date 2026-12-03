@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,35 +53,29 @@ impl HistoryStore {
 
     /// Добавляет непустую фразу в начало списка (хранится максимум 10 записей).
     pub fn push_phrase(&mut self, text: &str, language: Option<String>) -> bool {
-        self.push_session(self.next_id(), text, language, paths::unix_time_ms())
-    }
-
-    pub(crate) fn next_id(&self) -> u64 {
-        self.items
+        if text.trim().is_empty() {
+            return false;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let next_id = self
+            .items
             .iter()
             .map(|i| i.id)
             .max()
             .unwrap_or(0)
             .saturating_add(1)
-            .max(paths::unix_time_ms())
-    }
+            .max(now_ms);
 
-    pub(crate) fn push_session(
-        &mut self,
-        id: u64,
-        text: &str,
-        language: Option<String>,
-        created_at_unix_ms: u64,
-    ) -> bool {
-        if text.trim().is_empty() || self.items.iter().any(|item| item.id == id) {
-            return false;
-        }
+        self.items.retain(|item| item.text != text);
         self.items.insert(
             0,
             HistoryItem {
-                id,
+                id: next_id,
                 text: text.to_string(),
-                created_at_unix_ms,
+                created_at_unix_ms: now_ms,
                 language,
             },
         );
@@ -92,7 +87,6 @@ impl HistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn ignores_empty_and_caps_at_ten() {

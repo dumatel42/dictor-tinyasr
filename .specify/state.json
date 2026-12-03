@@ -1,6 +1,6 @@
 {
   "active": true,
-  "taskScope": "002-resilience-and-weak-cpu: Устранить buffer underrun/overrun на слабых ПК, вынести ресемплинг и прямую подачу в ASR из аудио-коллбэка, добавить auto low_cpu, Авто (RU+EN), инкрементальный черновик, финализацию при обрыве микрофона, лимит 15 мин и многоформатное восстановление буфера обмена",
+  "taskScope": "Единая версия TinyASR с русским и английским, диктовкой из 001 и устойчивостью из 002",
   "phase": "AWAITING_MANUAL_ACCEPTANCE",
   "featureDir": "specs/002-resilience-and-weak-cpu",
   "allowedFiles": [
@@ -28,12 +28,11 @@
     "Manual quickstart acceptance on weak PC / live mic / screenshot / crash recovery"
   ],
   "verificationEvidence": {
-    "clippy": "PASS (exit 0, 0 crate warnings)",
-    "cargo_test_debug": "PASS (23 unit + 1 integration tests passed, 0 failed)",
-    "cargo_test_release": "PASS (23 unit + 1 integration tests passed, 0 failed)",
-    "cargo_build_release": "PASS (36880896 bytes / 35.17 MiB <= 50 MB)",
-    "dumpbin_dependents": "PASS (only standard Windows OS DLLs, zero VCRUNTIME140.dll)",
-    "manual_quickstart_acceptance": "NOT VERIFIED (requires live weak PC, physical mic unplug, Win+Shift+S screenshot, and Task Manager kill)"
+    "cargo_check_and_clippy": "PASS",
+    "cargo_test_debug_and_release": "PASS (28 tests in each profile, plus speech fixtures)",
+    "release": "PASS (36982272 bytes, only system imports, SHA-256 59b45bbc59b3b3be619378136378aa3380555f0b8ef2074b21a41151a5e25cd0)",
+    "desktop": "PASS (three language options, microphone meter, single instance, draft restored into history)",
+    "manual_quickstart_acceptance": "PENDING physical shortcut across target apps and long running dictation on the affected PC"
   },
   "tasksCompleted": 15,
   "tasksTotal": 16

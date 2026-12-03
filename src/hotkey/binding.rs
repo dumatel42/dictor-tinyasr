@@ -25,28 +25,65 @@ pub const VK_RMENU: u32 = 0xA5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ModifierKey {
     Ctrl,
+    LCtrl,
+    RCtrl,
     Win,
+    LWin,
+    RWin,
     Alt,
+    LAlt,
+    RAlt,
     Shift,
+    LShift,
+    RShift,
 }
 
 impl ModifierKey {
     pub fn from_vk(vk: u32) -> Option<Self> {
         match vk {
-            VK_CONTROL | VK_LCONTROL | VK_RCONTROL => Some(Self::Ctrl),
-            VK_LWIN | VK_RWIN => Some(Self::Win),
-            VK_MENU | VK_LMENU | VK_RMENU => Some(Self::Alt),
-            VK_SHIFT | VK_LSHIFT | VK_RSHIFT => Some(Self::Shift),
+            VK_CONTROL => Some(Self::Ctrl),
+            VK_LCONTROL => Some(Self::LCtrl),
+            VK_RCONTROL => Some(Self::RCtrl),
+            VK_LWIN => Some(Self::LWin),
+            VK_RWIN => Some(Self::RWin),
+            VK_MENU => Some(Self::Alt),
+            VK_LMENU => Some(Self::LAlt),
+            VK_RMENU => Some(Self::RAlt),
+            VK_SHIFT => Some(Self::Shift),
+            VK_LSHIFT => Some(Self::LShift),
+            VK_RSHIFT => Some(Self::RShift),
             _ => None,
         }
+    }
+
+    pub fn matches_vk(self, vk: u32) -> bool {
+        let Some(key) = Self::from_vk(vk) else {
+            return false;
+        };
+        self == key
+            || matches!(
+                (self, key),
+                (Self::Ctrl, Self::LCtrl | Self::RCtrl)
+                    | (Self::Win, Self::LWin | Self::RWin)
+                    | (Self::Alt, Self::LAlt | Self::RAlt)
+                    | (Self::Shift, Self::LShift | Self::RShift)
+            )
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Ctrl => "Ctrl",
+            Self::LCtrl => "LCtrl",
+            Self::RCtrl => "RCtrl",
             Self::Win => "Win",
+            Self::LWin => "LWin",
+            Self::RWin => "RWin",
             Self::Alt => "Alt",
+            Self::LAlt => "LAlt",
+            Self::RAlt => "RAlt",
             Self::Shift => "Shift",
+            Self::LShift => "LShift",
+            Self::RShift => "RShift",
         }
     }
 }
@@ -81,7 +118,7 @@ pub struct HotkeyBinding {
 impl Default for HotkeyBinding {
     fn default() -> Self {
         Self {
-            modifiers: vec![ModifierKey::Ctrl, ModifierKey::Win],
+            modifiers: vec![ModifierKey::LCtrl, ModifierKey::LWin],
             key: None,
         }
     }
@@ -95,13 +132,19 @@ impl HotkeyBinding {
     }
 
     pub fn is_valid(&self) -> bool {
-        if self.key == Some(VK_ESCAPE) {
+        if self
+            .key
+            .is_some_and(|vk| !(1..=254).contains(&vk) || vk == VK_ESCAPE || is_modifier_vk(vk))
+        {
             return false;
         }
         !self.modifiers.is_empty() || self.key.is_some()
     }
 
     pub fn display_label(&self) -> String {
+        if *self == Self::default() {
+            return "Ctrl + Win".into();
+        }
         let mut parts: Vec<String> = self
             .modifiers
             .iter()

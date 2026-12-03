@@ -1,21 +1,41 @@
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, DeviceId, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, StreamConfig,
+    BufferSize, DeviceId, ErrorKind, FromSample, I24, SampleFormat, SizedSample, StreamConfig,
 };
-use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select_biased};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+};
+use windows::core::w;
 
 use crate::audio::resample::Resampler16k;
 use crate::storage::logger::{LogLevel, log_event};
+use crate::storage::recordings::{Recording, RecordingWriter};
 
-const RAW_QUEUE_CAPACITY: usize = 256;
-const LEVEL_INTERVAL: Duration = Duration::from_millis(33);
-const HEALTH_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const PACKETS: usize = 512;
+
+struct CapturePriority(Option<HANDLE>);
+
+thread_local! {
+    static CAPTURE_PRIORITY: CapturePriority = {
+        let mut task = 0;
+        CapturePriority(unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) }.ok())
+    };
+}
+
+impl Drop for CapturePriority {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AudioInputDeviceInfo {
@@ -23,66 +43,39 @@ pub struct AudioInputDeviceInfo {
     pub name: String,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum AudioEvent {
-    Level(f32),
-    FatalDisconnect(ErrorKind),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CaptureError {
-    NonFatal,
-    FatalDisconnect,
-}
-
-fn classify_cpal_error(kind: ErrorKind) -> CaptureError {
-    match kind {
-        ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {
-            CaptureError::NonFatal
-        }
-        _ => CaptureError::FatalDisconnect,
-    }
-}
-
 #[derive(Default)]
-struct AudioHealth {
-    xrun: AtomicU64,
-    device_changed: AtomicU64,
-    realtime_denied: AtomicU64,
-    queue_overrun: AtomicU64,
+struct CaptureStatus {
+    started: AtomicBool,
+    level: AtomicU32,
+    xruns: AtomicU64,
+    lost_frames: AtomicU64,
 }
 
-impl AudioHealth {
-    fn note_error(&self, kind: ErrorKind, fatal: &Sender<ErrorKind>) {
-        if classify_cpal_error(kind) == CaptureError::FatalDisconnect {
-            let _ = fatal.try_send(kind);
-            return;
-        }
-        match kind {
-            ErrorKind::Xrun => &self.xrun,
-            ErrorKind::DeviceChanged => &self.device_changed,
-            ErrorKind::RealtimeDenied => &self.realtime_denied,
-            _ => return,
-        }
-        .fetch_add(1, Ordering::Relaxed);
-    }
+pub struct CaptureOutcome {
+    pub failure: Option<String>,
+    pub xruns: u64,
+    pub lost_frames: u64,
+}
 
-    fn log_pending(&self) {
-        for (code, counter) in [
-            ("Xrun", &self.xrun),
-            ("DeviceChanged", &self.device_changed),
-            ("RealtimeDenied", &self.realtime_denied),
-            ("RawQueueOverrun", &self.queue_overrun),
-        ] {
-            let count = counter.swap(0, Ordering::Relaxed);
-            if count > 0 {
-                log_event(
-                    LogLevel::Warn,
-                    "audio",
-                    format_args!("{code} count={count}"),
-                );
-            }
+impl CaptureOutcome {
+    pub fn warning(&self) -> Option<String> {
+        let mut warnings = Vec::new();
+        if let Some(error) = &self.failure {
+            warnings.push(format!("Запись прервалась. {error}"));
         }
+        if self.xruns > 0 {
+            warnings.push(format!(
+                "Сбоев аудиоустройства: {}. Возможны пропуски.",
+                self.xruns
+            ));
+        }
+        if self.lost_frames > 0 {
+            warnings.push(format!(
+                "Буфер записи переполнился. Пропущено кадров: {}.",
+                self.lost_frames
+            ));
+        }
+        (!warnings.is_empty()).then(|| warnings.join(" "))
     }
 }
 
@@ -91,269 +84,334 @@ pub fn list_input_devices() -> Vec<AudioInputDeviceInfo> {
     let Ok(devices) = host.input_devices() else {
         return Vec::new();
     };
-    let mut list = Vec::new();
-    for dev in devices {
-        if let (Ok(id), Ok(desc)) = (dev.id(), dev.description()) {
-            list.push(AudioInputDeviceInfo {
-                id: id.to_string(),
-                name: desc.name().to_string(),
-            });
-        }
-    }
-    list
+    devices
+        .filter_map(|device| {
+            Some(AudioInputDeviceInfo {
+                id: device.id().ok()?.to_string(),
+                name: device.description().ok()?.name().to_owned(),
+            })
+        })
+        .collect()
 }
 
-type AudioStatus = Arc<dyn Fn(AudioEvent) + Send + Sync>;
-
 pub struct AudioCaptureHandle {
-    stop: Sender<()>,
+    stop: Option<Sender<()>>,
     join: Option<JoinHandle<()>>,
+    outcome: Receiver<CaptureOutcome>,
+    status: Arc<CaptureStatus>,
 }
 
 impl AudioCaptureHandle {
     pub fn start(
         device_id: Option<String>,
-        output: Option<Sender<Vec<f32>>>,
-        on_event: impl Fn(AudioEvent) + Send + Sync + 'static,
+        recording: Option<Arc<Recording>>,
     ) -> Result<Self, String> {
-        let (stop, stop_rx) = bounded(1);
-        let (init_tx, init_rx) = bounded(1);
-        let notify: AudioStatus = Arc::new(on_event);
+        let (stop, closed) = bounded::<()>(0);
+        let (finished, outcome) = bounded(1);
+        let status = Arc::new(CaptureStatus::default());
+        let thread_status = status.clone();
         let join = thread::Builder::new()
             .name("audio-capture".into())
             .spawn(move || {
-                let capture = match start_input(device_id.as_deref(), output, notify.clone()) {
-                    Ok(capture) => capture,
-                    Err(err) => {
-                        log_event(LogLevel::Error, "audio", "CaptureStartFailed");
-                        let _ = init_tx.send(Err(err));
-                        return;
-                    }
+                let result = run_capture(
+                    device_id.as_deref(),
+                    recording.clone(),
+                    closed,
+                    &thread_status,
+                );
+                let outcome = CaptureOutcome {
+                    failure: result.err(),
+                    xruns: thread_status.xruns.load(Ordering::Relaxed),
+                    lost_frames: thread_status.lost_frames.load(Ordering::Relaxed),
                 };
-                let _ = init_tx.send(Ok(()));
-                capture.wait_for_stop(stop_rx, &notify);
+                if outcome.failure.is_some() || outcome.xruns > 0 || outcome.lost_frames > 0 {
+                    log_event(LogLevel::Warn, "audio", format!(
+                        "Capture summary: xruns={}, dropped_frames={}, device_or_storage_failure={}",
+                        outcome.xruns, outcome.lost_frames, outcome.failure.is_some()
+                    ));
+                }
+                if let Some(recording) = recording
+                    && recording.has_audio()
+                    && let Some(warning) = outcome.warning()
+                {
+                    let _ = recording.save_status(&warning);
+                }
+                let _ = finished.send(outcome);
             })
-            .map_err(|err| format!("Не удалось создать поток захвата аудио: {err}"))?;
+            .map_err(|error| format!("Не удалось создать поток захвата: {error}"))?;
+        Ok(Self {
+            stop: Some(stop),
+            join: Some(join),
+            outcome,
+            status,
+        })
+    }
 
-        match init_rx
-            .recv()
-            .unwrap_or_else(|_| Err("Поток захвата аудио завершился до инициализации".into()))
-        {
-            Ok(()) => Ok(Self {
-                stop,
-                join: Some(join),
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.status.level.load(Ordering::Relaxed))
+    }
+
+    pub fn has_started(&self) -> bool {
+        self.status.started.load(Ordering::Acquire)
+    }
+
+    pub fn finished(&self) -> Option<CaptureOutcome> {
+        match self.outcome.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(CaptureOutcome {
+                failure: Some("Поток записи завершился неожиданно".into()),
+                xruns: self.status.xruns.load(Ordering::Relaxed),
+                lost_frames: self.status.lost_frames.load(Ordering::Relaxed),
             }),
-            Err(err) => {
-                let _ = join.join();
-                Err(err)
-            }
         }
     }
 
-    pub fn stop(self) {
-        drop(self);
+    pub fn request_stop(&mut self) {
+        drop(self.stop.take());
     }
-}
 
-impl Drop for AudioCaptureHandle {
-    fn drop(&mut self) {
-        let _ = self.stop.try_send(());
+    pub fn wait(mut self) {
+        self.request_stop();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
     }
 }
 
-struct RunningCapture {
-    stream: cpal::Stream,
-    health: Arc<AudioHealth>,
-    fatal: Receiver<ErrorKind>,
-}
-
-impl RunningCapture {
-    fn wait_for_stop(self, stop: Receiver<()>, notify: &AudioStatus) {
-        let fatal = loop {
-            select_biased! {
-                recv(self.fatal) -> result => break result.ok(),
-                recv(stop) -> _ => break None,
-                default(HEALTH_LOG_INTERVAL) => self.health.log_pending(),
-            }
-        };
-        drop(self.stream);
-        if let Some(kind) = fatal {
-            log_event(
-                LogLevel::Error,
-                "audio",
-                format_args!("FatalDisconnect {kind:?}"),
-            );
-            notify(AudioEvent::FatalDisconnect(kind));
-        }
-        self.health.log_pending();
+impl Drop for AudioCaptureHandle {
+    fn drop(&mut self) {
+        self.request_stop();
     }
 }
 
-fn select_input_device(preferred_id: Option<&str>) -> Result<cpal::Device, String> {
+fn run_capture(
+    id: Option<&str>,
+    recording: Option<Arc<Recording>>,
+    stop: Receiver<()>,
+    status: &Arc<CaptureStatus>,
+) -> Result<(), String> {
+    if matches!(stop.try_recv(), Err(TryRecvError::Disconnected)) {
+        return Ok(());
+    }
     let host = cpal::default_host();
-    if let Some(id_str) = preferred_id
-        && let Ok(parsed) = DeviceId::from_str(id_str)
-        && let Some(dev) = host.device_by_id(&parsed)
-    {
-        return Ok(dev);
-    }
-
-    host.default_input_device()
-        .ok_or_else(|| "Микрофон не найден (нет входного аудиоустройства)".to_string())
-}
-
-fn start_input(
-    preferred_id: Option<&str>,
-    output: Option<Sender<Vec<f32>>>,
-    notify: AudioStatus,
-) -> Result<RunningCapture, String> {
-    let device = select_input_device(preferred_id)?;
+    let preferred = id
+        .and_then(|id| DeviceId::from_str(id).ok())
+        .and_then(|id| host.device_by_id(&id));
+    let device = preferred
+        .or_else(|| host.default_input_device())
+        .ok_or("Микрофон не найден")?;
     let supported = device
         .default_input_config()
-        .map_err(|err| format!("Ошибка конфигурации микрофона: {err}"))?;
+        .map_err(|error| format!("Ошибка конфигурации микрофона: {error}"))?;
     let format = supported.sample_format();
-    let config = supported.into();
+    let mut config = supported.config();
+    let rate = config.sample_rate;
+    if rate == 0 || config.channels == 0 {
+        return Err("Микрофон сообщил неверный формат потока".into());
+    }
+    let frames_per_packet = (rate / 50).clamp(1, 8192) as usize;
+    config.buffer_size = BufferSize::Fixed(rate / 8);
+
+    let (stream, packets) = open_stream(&device, config, format, frames_per_packet, status)
+        .or_else(|_| {
+            log_event(
+                LogLevel::Info,
+                "audio",
+                "Device rejected fixed buffer; trying the system default",
+            );
+            config.buffer_size = BufferSize::Default;
+            open_stream(&device, config, format, frames_per_packet, status)
+        })
+        .map_err(|error| format!("Не удалось открыть микрофон: {error}"))?;
+
+    let mut writer = recording
+        .map(RecordingWriter::create)
+        .transpose()
+        .map_err(|error| format!("Не удалось создать аудиозапись: {error}"))?;
+    let mut resampler = Resampler16k::new(rate);
+    let mut consume = |packet: &[f32]| -> Result<(), String> {
+        let (samples, level) = resampler.push(packet, 1);
+        if let Some(writer) = writer.as_mut() {
+            writer
+                .append(&samples)
+                .map_err(|error| format!("Ошибка записи WAV: {error}"))?;
+        }
+        status.level.store(level.to_bits(), Ordering::Relaxed);
+        if !samples.is_empty() {
+            status.started.store(true, Ordering::Release);
+        }
+        Ok(())
+    };
+
+    let mut storage_failed = false;
+    let already_stopped = matches!(stop.try_recv(), Err(TryRecvError::Disconnected));
+    let mut result = if already_stopped {
+        Ok(())
+    } else {
+        stream
+            .play()
+            .map_err(|error| format!("Не удалось начать запись: {error}"))
+    };
+    if !already_stopped && result.is_ok() {
+        loop {
+            select_biased! {
+                recv(stop) -> _ => break,
+                recv(packets.errors) -> error => {
+                    result = Err(error.map_or_else(|_| "Поток микрофона завершился".into(), |error| error.to_string()));
+                    break;
+                }
+                recv(packets.ready) -> packet => {
+                    let Ok(packet) = packet else {
+                        result = Err("Микрофон перестал передавать звук".into());
+                        break;
+                    };
+                    let written = consume(&packet);
+                    let _ = packets.free.try_send(packet);
+                    if let Err(error) = written {
+                        storage_failed = true;
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    drop(stream);
+    // WASAPI may hand us additional packets before its capture thread exits.
+    if !storage_failed {
+        for packet in packets.ready.try_iter() {
+            if let Err(error) = consume(&packet) {
+                storage_failed = true;
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    if !storage_failed
+        && let Some(writer) = writer.as_mut()
+        && let Err(error) = writer.append(&resampler.finish())
+    {
+        result = Err(format!("Ошибка записи WAV: {error}"));
+    }
+    if let Some(writer) = writer
+        && let Err(error) = writer.finish()
+    {
+        result = Err(format!("Не удалось завершить запись WAV: {error}"));
+    }
+    result
+}
+
+struct Packets {
+    ready: Receiver<Vec<f32>>,
+    free: Sender<Vec<f32>>,
+    errors: Receiver<cpal::Error>,
+}
+
+fn open_stream(
+    device: &cpal::Device,
+    config: StreamConfig,
+    format: SampleFormat,
+    frames: usize,
+    status: &Arc<CaptureStatus>,
+) -> Result<(cpal::Stream, Packets), cpal::Error> {
     match format {
-        SampleFormat::F32 => start_stream::<f32>(&device, config, output, notify),
-        SampleFormat::I16 => start_stream::<i16>(&device, config, output, notify),
-        SampleFormat::U16 => start_stream::<u16>(&device, config, output, notify),
-        other => Err(format!("Неподдерживаемый формат аудио: {other:?}")),
+        SampleFormat::U8 => build_stream::<u8>(device, config, frames, status),
+        SampleFormat::U16 => build_stream::<u16>(device, config, frames, status),
+        SampleFormat::I16 => build_stream::<i16>(device, config, frames, status),
+        SampleFormat::I24 => build_stream::<I24>(device, config, frames, status),
+        SampleFormat::I32 => build_stream::<i32>(device, config, frames, status),
+        SampleFormat::I64 => build_stream::<i64>(device, config, frames, status),
+        SampleFormat::F32 => build_stream::<f32>(device, config, frames, status),
+        SampleFormat::F64 => build_stream::<f64>(device, config, frames, status),
+        _ => Err(ErrorKind::UnsupportedConfig.into()),
     }
 }
 
-fn start_stream<T: SizedSample + Send + 'static>(
+fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    output: Option<Sender<Vec<f32>>>,
-    notify: AudioStatus,
-) -> Result<RunningCapture, String>
+    frames: usize,
+    status: &Arc<CaptureStatus>,
+) -> Result<(cpal::Stream, Packets), cpal::Error>
 where
+    T: SizedSample,
     f32: FromSample<T>,
 {
     let channels = usize::from(config.channels);
-    let src_rate = config.sample_rate;
-    let packet_samples = src_rate.div_ceil(50) as usize * channels;
-    if packet_samples == 0 {
-        return Err("Микрофон вернул неверную конфигурацию аудио".into());
+    let (free, available) = bounded(PACKETS);
+    let (filled, ready) = bounded(PACKETS);
+    let (fatal, errors) = bounded(1);
+    for _ in 0..PACKETS {
+        let _ = free.try_send(Vec::<f32>::with_capacity(frames));
     }
-    let (raw_tx, raw_rx) = bounded(RAW_QUEUE_CAPACITY);
-    let (pool_tx, pool_rx) = bounded(RAW_QUEUE_CAPACITY);
-    for _ in 0..RAW_QUEUE_CAPACITY {
-        let _ = pool_tx.try_send(Vec::with_capacity(packet_samples));
-    }
-    let health = Arc::new(AudioHealth::default());
-
-    let open = |buffer_size| {
-        let raw_tx = raw_tx.clone();
-        let pool_rx = pool_rx.clone();
-        let data_health = health.clone();
-        let error_health = health.clone();
-        let (fatal_tx, fatal_rx) = bounded(1);
-        let stream = device.build_input_stream(
-            StreamConfig {
-                buffer_size,
-                ..config
-            },
-            move |data: &[T], _| {
-                for chunk in data.chunks(packet_samples) {
-                    let Ok(mut buffer) = pool_rx.try_recv() else {
-                        data_health.queue_overrun.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    };
-                    buffer.extend_from_slice(chunk);
-                    if raw_tx.try_send(buffer).is_err() {
-                        data_health.queue_overrun.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                }
-            },
-            move |err| error_health.note_error(err.kind(), &fatal_tx),
-            None,
-        )?;
-        stream.play()?;
-        Ok::<_, cpal::Error>((stream, fatal_rx))
-    };
-
-    let (stream, fatal) = match open(BufferSize::Fixed(src_rate / 10)) {
-        Ok(capture) => capture,
-        Err(err) => {
-            log_event(
-                LogLevel::Warn,
-                "audio",
-                format_args!("DefaultBufferFallback {:?}", err.kind()),
+    let input_status = status.clone();
+    let error_status = status.clone();
+    let stream = device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            CAPTURE_PRIORITY.with(|_| {});
+            queue_samples(
+                data,
+                frames,
+                channels,
+                &available,
+                &filled,
+                &input_status.lost_frames,
             );
-            open(BufferSize::Default)
-                .map_err(|err| format!("Не удалось открыть микрофон: {err}"))?
-        }
-    };
-
-    thread::Builder::new()
-        .name("audio-preprocess".into())
-        .spawn(move || preprocess(raw_rx, pool_tx, (src_rate, channels), output, &notify))
-        .map_err(|err| format!("Не удалось запустить обработку аудио: {err}"))?;
-
-    Ok(RunningCapture {
+        },
+        move |error| report_stream_error(error, &error_status, &fatal),
+        None,
+    )?;
+    Ok((
         stream,
-        health,
-        fatal,
-    })
+        Packets {
+            ready,
+            free,
+            errors,
+        },
+    ))
 }
 
-#[derive(Default)]
-struct LevelMeter {
-    smoothed: Option<f32>,
-    last_sent: Option<Instant>,
-}
-
-impl LevelMeter {
-    fn update(&mut self, level: f32, now: Instant) -> Option<f32> {
-        let previous = self.smoothed.unwrap_or(level);
-        let smoothed = previous + (level - previous) * 0.45;
-        self.smoothed = Some(smoothed);
-        if self
-            .last_sent
-            .is_some_and(|last| now.duration_since(last) < LEVEL_INTERVAL)
-        {
-            return None;
-        }
-        self.last_sent = Some(now);
-        Some(smoothed)
-    }
-}
-
-fn preprocess<T: Copy>(
-    raw: Receiver<Vec<T>>,
-    pool: Sender<Vec<T>>,
-    (src_rate, channels): (u32, usize),
-    mut output: Option<Sender<Vec<f32>>>,
-    notify: &AudioStatus,
+fn queue_samples<T>(
+    data: &[T],
+    frames: usize,
+    channels: usize,
+    available: &Receiver<Vec<f32>>,
+    filled: &Sender<Vec<f32>>,
+    lost: &AtomicU64,
 ) where
+    T: SizedSample,
     f32: FromSample<T>,
 {
-    let mut resampler = Resampler16k::new(src_rate);
-    let mut meter = LevelMeter::default();
-    let mut floats = Vec::new();
-    for mut packet in raw {
-        floats.clear();
-        floats.extend(packet.iter().copied().map(f32::from_sample));
+    for slice in data.chunks(frames * channels) {
+        let Ok(mut packet) = available.try_recv() else {
+            lost.fetch_add((slice.len() / channels) as u64, Ordering::Relaxed);
+            continue;
+        };
         packet.clear();
-        let _ = pool.try_send(packet);
-
-        let (samples, level) = resampler.push(&floats, channels);
-        if let Some(level) = meter.update(level, Instant::now()) {
-            notify(AudioEvent::Level(level));
-        }
-        if !samples.is_empty() && output.as_ref().is_some_and(|tx| tx.send(samples).is_err()) {
-            output = None;
-        }
+        packet.extend(slice.chunks_exact(channels).map(|frame| {
+            let sum: f32 = frame
+                .iter()
+                .copied()
+                .map(f32::from_sample_)
+                .filter(|sample| sample.is_finite())
+                .sum();
+            sum / channels as f32
+        }));
+        // A free packet always owns one slot in the filled queue.
+        let _ = filled.try_send(packet);
     }
-    if let Some(tx) = output {
-        let tail = resampler.finish();
-        if !tail.is_empty() {
-            let _ = tx.send(tail);
+}
+
+fn report_stream_error(error: cpal::Error, status: &CaptureStatus, fatal: &Sender<cpal::Error>) {
+    match error.kind() {
+        ErrorKind::Xrun => {
+            status.xruns.fetch_add(1, Ordering::Relaxed);
+        }
+        ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
+        _ => {
+            let _ = fatal.try_send(error);
         }
     }
 }
@@ -363,54 +421,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nonfatal_events_keep_capture_open_and_count_xruns() {
-        let health = AudioHealth::default();
-        let (fatal_tx, fatal_rx) = bounded(1);
-        for kind in [
-            ErrorKind::Xrun,
-            ErrorKind::DeviceChanged,
-            ErrorKind::RealtimeDenied,
-            ErrorKind::Xrun,
-        ] {
-            assert_eq!(classify_cpal_error(kind), CaptureError::NonFatal);
-            health.note_error(kind, &fatal_tx);
+    fn xrun_is_not_a_fatal_stream_error() {
+        let (tx, rx) = bounded(1);
+        let status = CaptureStatus::default();
+        for _ in 0..3 {
+            report_stream_error(ErrorKind::Xrun.into(), &status, &tx);
         }
-        assert!(fatal_rx.is_empty());
-        assert_eq!(health.xrun.load(Ordering::Relaxed), 2);
-        for kind in [
-            ErrorKind::DeviceNotAvailable,
-            ErrorKind::StreamInvalidated,
-            ErrorKind::PermissionDenied,
-        ] {
-            assert_eq!(classify_cpal_error(kind), CaptureError::FatalDisconnect);
-            health.note_error(kind, &fatal_tx);
-            assert_eq!(fatal_rx.try_recv().unwrap(), kind);
-        }
-    }
-
-    #[test]
-    fn level_updates_are_smoothed_and_rate_limited() {
-        let mut meter = LevelMeter::default();
-        let start = Instant::now();
-        assert_eq!(meter.update(0.0, start), Some(0.0));
-        assert_eq!(meter.update(1.0, start + Duration::from_millis(10)), None);
-        let level = meter.update(1.0, start + LEVEL_INTERVAL).unwrap();
-        assert!((0.45..1.0).contains(&level));
-    }
-
-    #[test]
-    fn preprocessing_drains_raw_packets_to_asr_in_order() {
-        let (raw_tx, raw_rx) = bounded(2);
-        let (sample_tx, sample_rx) = bounded(2);
-        let (pool_tx, _pool_rx) = bounded(2);
-        raw_tx.send(vec![16384_i16, 0]).unwrap();
-        raw_tx.send(vec![-16384, -32768]).unwrap();
-        drop(raw_tx);
-        let notify: AudioStatus = Arc::new(|_| {});
-        preprocess(raw_rx, pool_tx, (16_000, 1), Some(sample_tx), &notify);
-        assert_eq!(
-            sample_rx.iter().collect::<Vec<_>>(),
-            [vec![0.5, 0.0], vec![-0.5, -1.0]]
+        assert_eq!(status.xruns.load(Ordering::Relaxed), 3);
+        assert!(
+            rx.try_recv().is_err(),
+            "a recoverable xrun must not cancel the recording"
         );
+        report_stream_error(ErrorKind::DeviceNotAvailable.into(), &status, &tx);
+        assert_eq!(rx.try_recv().unwrap().kind(), ErrorKind::DeviceNotAvailable);
+    }
+
+    #[test]
+    fn full_packet_pool_keeps_queued_audio_and_counts_missing_frames() {
+        let (free, available) = bounded(2);
+        let (filled, ready) = bounded(2);
+        for _ in 0..2 {
+            free.send(Vec::with_capacity(2)).unwrap();
+        }
+        let lost = AtomicU64::new(0);
+        queue_samples(
+            &[0.125_f32, 0.25, 0.5, 0.75, 1.0],
+            2,
+            1,
+            &available,
+            &filled,
+            &lost,
+        );
+        assert_eq!(lost.load(Ordering::Relaxed), 1);
+        assert_eq!(ready.try_recv().unwrap(), vec![0.125, 0.25]);
+        assert_eq!(ready.try_recv().unwrap(), vec![0.5, 0.75]);
     }
 }

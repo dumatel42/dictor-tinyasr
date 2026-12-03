@@ -17,7 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CBS_DROPDOWNLIST, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     GWLP_USERDATA, GetWindowLongPtrW, HMENU, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE,
     SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    SetWindowTextW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
+    WM_COMMAND, WM_CREATE,
     WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
     WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
@@ -400,7 +401,7 @@ fn sync_controls_from_state(st: &SettingsState) {
     unsafe {
         let banner_text = if st.config.first_run_completed {
             format!(
-                "TinyASR Desktop — автономная голосовая диктовка (en-ru-uk).\r\nНажмите {} в любом окне (ChatGPT, Obsidian, Codex, Telegram).",
+                "TinyASR Desktop — автономная диктовка на русском и английском.\r\nНажмите {} в поле ввода.",
                 st.config.hotkey.display_label()
             )
         } else {
@@ -733,6 +734,19 @@ unsafe extern "system" fn settings_wnd_proc(
                     _ => {}
                 }
                 LRESULT(0)
+            }
+            WM_ACTIVATE if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SettingsState>;
+                if let Some(state) = ptr.as_ref()
+                    && let Ok(mut state) = state.try_borrow_mut()
+                    && state.capturing_hotkey
+                {
+                    state.capturing_hotkey = false;
+                    Win32KeyboardHook::set_capture_channel(None);
+                    let _ = HOTKEY_CAPTURE_RX.lock().map(|mut receiver| *receiver = None);
+                    reset_hotkey_labels(&state);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CLOSE => {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SettingsState>;

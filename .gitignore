@@ -1,15 +1,12 @@
 # Rust build artifacts
 /target/
+/dist/
 *.rs.bk
 *.rlib
 *.pdb
 
-# Downloaded compressed models (fetched via scripts/fetch-models.ps1)
-/assets/models/*.gz
+# Temporary downloads
 /assets/models/*.tmp
-
-# Vendored upstream tinyasr (fetched deterministically via scripts/fetch-models.ps1)
-/vendor/tinyasr/
 
 # OS / IDE / Agent local files
 .DS_Store

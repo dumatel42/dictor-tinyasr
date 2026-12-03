@@ -3,11 +3,11 @@ name = "tinyasr-desktop"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Autonomous offline Windows dictation tool powered by tinyasr en-ru-uk"
+description = "Offline Russian and English dictation for Windows"
 
 [dependencies]
 tinyasr = { path = "vendor/tinyasr" }
-cpal = { version = "0.18.2", features = ["realtime"] }
+cpal = "0.18.2"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -28,6 +28,7 @@ features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Controls",

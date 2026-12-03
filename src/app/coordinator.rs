@@ -1,32 +1,38 @@
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    IsDialogMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-    TranslateMessage, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, IsDialogMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 use crate::app::single_instance::CONTROLLER_WINDOW_CLASS;
 use crate::asr::engine::AsrEngine;
 use crate::asr::worker::{AsrCommand, AsrUiEvent, AsrWorkerHandle};
-use crate::audio::capture::{AudioCaptureHandle, AudioEvent};
+use crate::audio::capture::{AudioCaptureHandle, CaptureOutcome};
 use crate::audio::chime;
 use crate::clipboard::paste::{PasteOutcome, paste_text_and_restore};
 use crate::hotkey::state::HotkeyCommand;
 use crate::hotkey::win32_hook::Win32KeyboardHook;
 use crate::storage::autostart::sync_autostart;
 use crate::storage::config::UserConfig;
-use crate::storage::draft::{DraftSession, DraftStore};
+use crate::storage::draft::DraftSession;
 use crate::storage::history::HistoryStore;
 use crate::storage::logger::{LogLevel, log_event};
 use crate::storage::paths;
+use crate::storage::recordings::{self, Recording};
 use crate::ui::icon::IconState;
 use crate::ui::overlay::{OverlayModel, OverlayPhase, OverlayWindow};
 use crate::ui::settings::{HOTKEY_CAPTURE_RX, SettingsAction, SettingsWindow};
@@ -37,8 +43,7 @@ use crate::ui::{
 };
 
 const TIMER_UI_TICK_ID: usize = 1;
-const HANDS_FREE_LIMIT: Duration = Duration::from_secs(900);
-const ASR_AUDIO_QUEUE_CAPACITY: usize = 256;
+const HANDS_FREE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Copy)]
 struct WakeHwnd(isize);
@@ -48,14 +53,10 @@ impl WakeHwnd {
         Self(hwnd.0 as isize)
     }
 
-    fn hwnd(self) -> HWND {
-        HWND(self.0 as *mut _)
-    }
-
     fn post(self) {
         unsafe {
             let _ = PostMessageW(
-                Some(self.hwnd()),
+                Some(HWND(self.0 as *mut _)),
                 WM_APP_COORDINATOR_WAKE,
                 WPARAM(0),
                 LPARAM(0),
@@ -85,14 +86,26 @@ fn spawn_wake_bridge<T: Send + 'static>(
 
 enum InternalEvent {
     Hotkey(HotkeyCommand),
-    Audio(u64, AudioEvent),
-    MicTest(u64, AudioEvent),
     Asr(AsrUiEvent),
     Settings(SettingsAction),
     PasteFinished {
         session_id: u64,
         outcome: PasteOutcome,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DictationState {
+    Idle,
+    Capturing,
+    Stopping {
+        cancelled: bool,
+        paste_target: Option<HWND>,
+    },
+    Recognizing {
+        paste_target: Option<HWND>,
+    },
+    Pasting,
 }
 
 fn wide_null(s: &str) -> Vec<u16> {
@@ -131,14 +144,13 @@ pub fn run_application(engine: AsrEngine) -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW controller failed: {e}"))?;
 
-        let _ = HWND_MESSAGE;
         let _ = SetTimer(Some(hwnd), TIMER_UI_TICK_ID, 33, None);
 
         let mut app = AppCoordinator::new(hwnd, engine)?;
         app.on_startup();
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if app.handle_window_message(&msg) {
                 continue;
             }
@@ -160,7 +172,6 @@ struct AppCoordinator {
     hwnd: HWND,
     config: UserConfig,
     history: HistoryStore,
-    draft: Option<DraftStore>,
     paused: bool,
 
     tray: TrayController,
@@ -171,36 +182,63 @@ struct AppCoordinator {
     asr: AsrWorkerHandle,
     active_audio: Option<AudioCaptureHandle>,
     mic_test_audio: Option<AudioCaptureHandle>,
-    mic_test_id: u64,
+    paste_worker: Option<thread::JoinHandle<()>>,
 
     event_tx: Sender<InternalEvent>,
     event_rx: Receiver<InternalEvent>,
 
     active_session_id: u64,
     active_cancel_flag: Option<Arc<AtomicBool>>,
-    draft_available: bool,
+    active_recording: Option<Arc<Recording>>,
+    capture_started_at: Option<Instant>,
+    capture_target: Option<HWND>,
+    draft_path: Option<PathBuf>,
+    recovered_draft: bool,
+    state: DictationState,
+    asr_failed: bool,
+    session_status: Option<OverlayPhase>,
     overlay_model: OverlayModel,
-    recording_started_at: Option<Instant>,
-    is_finalizing: bool,
-    exit_requested: bool,
     error_hide_ticks: u32,
 }
 
 impl AppCoordinator {
     fn new(hwnd: HWND, engine: AsrEngine) -> Result<Self, String> {
         let config = UserConfig::load_default_location();
-        let history = HistoryStore::load_default_location();
-        let draft = paths::draft_file_path().ok().map(DraftStore::new);
+        let mut history = if config.persist_history {
+            HistoryStore::load_default_location()
+        } else {
+            HistoryStore::default()
+        };
+        let mut recovered_draft = false;
+        let draft_path = if config.persist_history {
+            paths::draft_file_path().ok().filter(|path| {
+                match DraftSession::recover(path, &mut history, HistoryStore::save_default_location)
+                {
+                    Ok(recovered) => {
+                        recovered_draft = recovered;
+                        if recovered {
+                            log_event(
+                                LogLevel::Info,
+                                "draft",
+                                "Recovered a saved checkpoint into history",
+                            );
+                        }
+                        true
+                    }
+                    Err(_) => {
+                        log_event(
+                            LogLevel::Warn,
+                            "draft",
+                            "Existing checkpoint preserved after failed recovery",
+                        );
+                        false
+                    }
+                }
+            })
+        } else {
+            None
+        };
         let (event_tx, event_rx) = unbounded::<InternalEvent>();
-        let profile = engine.cpu_profile();
-        log_event(
-            LogLevel::Info,
-            "coordinator",
-            format_args!(
-                "AsrProfile cores={} threads={} low_cpu={}",
-                profile.logical_cores, profile.threads, profile.low_cpu,
-            ),
-        );
 
         let wake = WakeHwnd::from_hwnd(hwnd);
 
@@ -253,7 +291,6 @@ impl AppCoordinator {
             },
             config,
             history,
-            draft,
             paused: false,
             tray,
             overlay,
@@ -262,21 +299,29 @@ impl AppCoordinator {
             asr,
             active_audio: None,
             mic_test_audio: None,
-            mic_test_id: 0,
+            paste_worker: None,
             event_tx,
             event_rx,
             active_session_id: 0,
             active_cancel_flag: None,
-            draft_available: false,
-            recording_started_at: None,
-            is_finalizing: false,
-            exit_requested: false,
+            active_recording: None,
+            capture_started_at: None,
+            capture_target: None,
+            draft_path,
+            recovered_draft,
+            state: DictationState::Idle,
+            asr_failed: false,
+            session_status: None,
             error_hide_ticks: 0,
         })
     }
 
     fn on_startup(&mut self) {
-        self.recover_pending_draft();
+        if self.recovered_draft {
+            self.show_status(OverlayPhase::Notice(
+                "Черновик восстановлен в истории трея.".into(),
+            ));
+        }
         if !self.config.first_run_completed {
             self.settings.show(&self.config);
         }
@@ -308,7 +353,9 @@ impl AppCoordinator {
                         TrayAction::OpenSettings => self.settings.show(&self.config),
                         TrayAction::TogglePause => self.toggle_pause(),
                         TrayAction::CopyHistory(_) => {}
-                        TrayAction::Exit => self.request_exit(),
+                        TrayAction::OpenRecordings => self.open_recordings(),
+                        TrayAction::RecoverRecording => self.recover_recording(),
+                        TrayAction::Exit => unsafe { PostQuitMessage(0) },
                     }
                 }
                 true
@@ -317,25 +364,17 @@ impl AppCoordinator {
                 let id = msg.wParam.0;
                 if id == TIMER_UI_TICK_ID {
                     self.drain_events();
+                    self.drain_audio();
                     if let Ok(mut rx_guard) = HOTKEY_CAPTURE_RX.try_lock()
                         && rx_guard.is_some()
                     {
                         self.settings.poll_hotkey_capture(&mut rx_guard);
                     }
-                    if let Some(started_at) = self.recording_started_at {
-                        if started_at.elapsed() >= HANDS_FREE_LIMIT
-                            && Win32KeyboardHook::is_hands_free()
-                        {
-                            log_event(LogLevel::Info, "coordinator", "HandsFreeLimitReached");
-                            self.stop_and_finalize_dictation(Some(
-                                "Достигнут лимит 15 минут. Завершаю распознавание.",
-                            ));
-                        } else {
-                            self.overlay.update(self.overlay_model.clone());
-                        }
+                    if self.state == DictationState::Capturing {
+                        self.overlay.update(self.overlay_model.clone());
                     } else if self.error_hide_ticks > 0 {
                         self.error_hide_ticks -= 1;
-                        if self.error_hide_ticks == 0 && !self.is_finalizing {
+                        if self.error_hide_ticks == 0 && self.state == DictationState::Idle {
                             self.overlay.hide();
                         }
                     }
@@ -350,10 +389,6 @@ impl AppCoordinator {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
                 InternalEvent::Hotkey(cmd) => self.on_hotkey_command(cmd),
-                InternalEvent::Audio(session_id, event) => {
-                    self.on_dictation_audio(session_id, event)
-                }
-                InternalEvent::MicTest(test_id, event) => self.on_mic_test_audio(test_id, event),
                 InternalEvent::Asr(asrev) => self.on_asr_event(asrev),
                 InternalEvent::Settings(sact) => self.on_settings_action(sact),
                 InternalEvent::PasteFinished {
@@ -364,99 +399,218 @@ impl AppCoordinator {
         }
     }
 
-    fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
-        Win32KeyboardHook::set_paused(self.paused);
-        let state = if self.paused {
+    fn drain_audio(&mut self) {
+        if let Some(capture) = self.active_audio.as_ref() {
+            if self.state == DictationState::Capturing {
+                self.overlay_model.level_rms = capture.level();
+                if self.overlay_model.phase == OverlayPhase::Starting && capture.has_started() {
+                    self.capture_started_at = Some(Instant::now());
+                    self.overlay_model.phase = OverlayPhase::Listening;
+                    chime::play_start(self.config.sound_cues);
+                }
+            }
+            if let Some(outcome) = capture.finished() {
+                self.on_capture_finished(outcome);
+            }
+        }
+        if self.state == DictationState::Capturing
+            && self
+                .capture_started_at
+                .is_some_and(|start| start.elapsed() >= HANDS_FREE_LIMIT)
+            && Win32KeyboardHook::is_hands_free()
+        {
+            log_event(
+                LogLevel::Info,
+                "audio",
+                "Hands-free capture reached the 15 minute limit",
+            );
+            self.session_status = Some(OverlayPhase::Notice("15 минут записи сохранены.".into()));
+            self.stop_capture(self.original_target(), false);
+            chime::play_stop(self.config.sound_cues);
+        }
+        if let Some(test) = self.mic_test_audio.as_ref() {
+            self.settings.set_mic_level(test.level());
+            if let Some(outcome) = test.finished() {
+                self.stop_mic_test();
+                if let Some(error) = outcome.failure {
+                    self.show_status(OverlayPhase::Error(error));
+                }
+            }
+        }
+    }
+
+    fn set_tray_state(&mut self) {
+        let icon = if self.state == DictationState::Capturing {
+            IconState::Listening
+        } else if self.paused {
             IconState::Paused
         } else {
             IconState::Idle
         };
         self.tray
-            .set_state(state, &self.config.hotkey.display_label());
+            .set_state(icon, &self.config.hotkey.display_label());
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        Win32KeyboardHook::set_paused(self.paused);
+        if self.paused && self.state == DictationState::Capturing {
+            self.cancel_dictation();
+        }
+        self.set_tray_state();
     }
 
     fn on_hotkey_command(&mut self, cmd: HotkeyCommand) {
         match cmd {
-            HotkeyCommand::StartRecording => {
-                if self.recording_started_at.is_some() || self.is_finalizing || self.exit_requested
-                {
-                    return;
-                }
+            HotkeyCommand::StartRecording if !self.paused && self.state == DictationState::Idle => {
                 self.stop_mic_test();
                 self.start_dictation();
             }
-            HotkeyCommand::StopAndFinalize => {
-                self.stop_and_finalize_dictation(None);
+            HotkeyCommand::StopAndFinalize if self.state == DictationState::Capturing => {
+                let target = unsafe { GetForegroundWindow() };
+                let was_listening = self.overlay_model.phase == OverlayPhase::Listening;
+                self.stop_capture((!target.is_invalid()).then_some(target), false);
+                chime::play_stop(self.config.sound_cues && was_listening);
             }
-            HotkeyCommand::CancelRecording => {
-                self.cancel_dictation();
-            }
+            HotkeyCommand::CancelRecording => self.cancel_dictation(),
+            _ => {}
         }
+    }
+
+    fn begin_asr(&mut self, recording: Arc<Recording>) {
+        self.active_session_id = self.active_session_id.wrapping_add(1);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.active_cancel_flag = Some(cancel_flag.clone());
+        self.active_recording = Some(recording.clone());
+        self.asr_failed = false;
+        self.session_status = None;
+        self.error_hide_ticks = 0;
+        self.asr.send(AsrCommand::StartSession {
+            session_id: self.active_session_id,
+            language_mode: self.config.language_mode,
+            cancel_flag,
+            recording,
+            draft_path: self.draft_path.clone(),
+        });
     }
 
     fn start_dictation(&mut self) {
-        self.draft_available = self.recover_pending_draft();
-        self.active_session_id = self
-            .history
-            .next_id()
-            .max(self.active_session_id.saturating_add(1));
-        let session_id = self.active_session_id;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.error_hide_ticks = 0;
-
-        let (sample_tx, sample_rx) = bounded(ASR_AUDIO_QUEUE_CAPACITY);
-        let wake = WakeHwnd::from_hwnd(self.hwnd);
-        let events = self.event_tx.clone();
-
-        match AudioCaptureHandle::start(
-            self.config.input_device_id.clone(),
-            Some(sample_tx),
-            move |event| {
-                let _ = events.send(InternalEvent::Audio(session_id, event));
-                wake.post();
-            },
-        ) {
-            Ok(handle) => {
-                self.active_audio = Some(handle);
-                self.recording_started_at = Some(Instant::now());
-                self.active_cancel_flag = Some(cancel_flag.clone());
-                self.asr.send(AsrCommand::StartSession {
-                    session_id,
-                    language_mode: self.config.language_mode,
-                    cancel_flag,
-                    audio: sample_rx,
-                });
-                chime::play_start(self.config.sound_cues);
-                self.tray
-                    .set_state(IconState::Listening, &self.config.hotkey.display_label());
-                self.overlay_model = OverlayModel {
-                    phase: OverlayPhase::Listening,
-                    level_rms: 0.0,
-                    live_text: String::new(),
-                    show_live_text: self.config.show_live_text,
-                };
-                self.overlay.update(self.overlay_model.clone());
+        let result = recordings::folder()
+            .map_err(|error| error.to_string())
+            .and_then(|folder| {
+                let recording = Recording::new(&folder);
+                let audio = AudioCaptureHandle::start(
+                    self.config.input_device_id.clone(),
+                    Some(recording.clone()),
+                )?;
+                Ok((recording, audio))
+            });
+        let (recording, audio) = match result {
+            Ok(session) => session,
+            Err(error) => {
+                Win32KeyboardHook::abort_recording();
+                self.show_status(OverlayPhase::Error(error));
+                return;
             }
-            Err(err) => {
-                Win32KeyboardHook::begin_finalization();
-                self.finish_finalization();
-                self.show_error(err);
-            }
+        };
+        self.active_audio = Some(audio);
+        self.capture_started_at = None;
+        let target = unsafe { GetForegroundWindow() };
+        self.capture_target = (!target.is_invalid()).then_some(target);
+        self.begin_asr(recording);
+        self.state = DictationState::Capturing;
+        self.set_tray_state();
+        self.overlay_model = OverlayModel {
+            phase: OverlayPhase::Starting,
+            level_rms: 0.0,
+            live_text: String::new(),
+            show_live_text: self.config.show_live_text,
+        };
+        self.overlay.update(self.overlay_model.clone());
+    }
+
+    fn stop_capture(&mut self, paste_target: Option<HWND>, cancelled: bool) {
+        self.state = DictationState::Stopping {
+            cancelled,
+            paste_target,
+        };
+        Win32KeyboardHook::hold_finalization();
+        if let Some(capture) = self.active_audio.as_mut() {
+            capture.request_stop();
+        }
+        self.set_tray_state();
+        if cancelled {
+            self.overlay.hide();
+        } else {
+            self.overlay_model.phase = OverlayPhase::Finalizing;
+            self.overlay_model.level_rms = 0.0;
+            self.overlay.update(self.overlay_model.clone());
         }
     }
 
-    fn stop_and_finalize_dictation(&mut self, reason: Option<&'static str>) {
-        if self.recording_started_at.take().is_none() {
+    fn cancel_dictation(&mut self) {
+        if matches!(self.state, DictationState::Idle | DictationState::Pasting) {
             return;
         }
-        self.is_finalizing = true;
-        Win32KeyboardHook::begin_finalization();
-        if let Some(handle) = self.active_audio.take() {
-            handle.stop();
+        if let Some(flag) = self.active_cancel_flag.take() {
+            flag.store(true, Ordering::Release);
         }
-        chime::play_stop(self.config.sound_cues);
-        self.overlay_model.phase = OverlayPhase::Finalizing(reason);
+        self.asr.send(AsrCommand::CancelSession {
+            session_id: self.active_session_id,
+            draft_path: self.draft_path.clone(),
+        });
+        if self.active_audio.is_some() {
+            self.stop_capture(None, true);
+        } else {
+            self.end_session();
+        }
+    }
+
+    fn on_capture_finished(&mut self, outcome: CaptureOutcome) {
+        drop(self.active_audio.take());
+        let (cancelled, target) = match self.state {
+            DictationState::Capturing => (false, self.original_target()),
+            DictationState::Stopping {
+                cancelled,
+                paste_target,
+            } => (cancelled, paste_target),
+            _ => return,
+        };
+        if self.session_status.is_none()
+            && let Some(mut warning) = outcome.warning()
+        {
+            if self
+                .active_recording
+                .as_ref()
+                .is_some_and(|recording| recording.has_audio())
+            {
+                warning.push_str(" Принятый звук сохранён в папке записей.");
+            }
+            self.session_status = Some(OverlayPhase::Error(warning));
+        }
+        if cancelled || self.asr_failed {
+            self.end_session();
+            return;
+        }
+        let paste_target = if outcome.failure.is_some() {
+            self.original_target()
+                .filter(|window| target == Some(*window))
+        } else {
+            target
+        };
+        self.begin_finalization(paste_target);
+    }
+
+    fn original_target(&self) -> Option<HWND> {
+        self.capture_target
+            .filter(|&target| unsafe { GetForegroundWindow() } == target)
+    }
+
+    fn begin_finalization(&mut self, paste_target: Option<HWND>) {
+        self.state = DictationState::Recognizing { paste_target };
+        Win32KeyboardHook::hold_finalization();
+        self.set_tray_state();
+        self.overlay_model.phase = OverlayPhase::Finalizing;
         self.overlay_model.level_rms = 0.0;
         self.overlay.update(self.overlay_model.clone());
         self.asr.send(AsrCommand::FinishSession {
@@ -464,69 +618,69 @@ impl AppCoordinator {
         });
     }
 
-    fn cancel_dictation(&mut self) {
-        let Some(flag) = self.active_cancel_flag.take() else {
-            return;
-        };
-        flag.store(true, Ordering::Release);
-        self.recording_started_at = None;
-        if let Some(handle) = self.active_audio.take() {
-            handle.stop();
-        }
-        self.asr.send(AsrCommand::CancelSession {
-            session_id: self.active_session_id,
-        });
-        self.clear_active_draft();
-        self.overlay.hide();
-        let tray_state = if self.paused {
-            IconState::Paused
-        } else {
-            IconState::Idle
-        };
-        self.tray
-            .set_state(tray_state, &self.config.hotkey.display_label());
-        self.finish_finalization();
-    }
-
-    fn on_dictation_audio(&mut self, session_id: u64, event: AudioEvent) {
-        if session_id != self.active_session_id || self.recording_started_at.is_none() {
+    fn recover_recording(&mut self) {
+        if self.state != DictationState::Idle {
             return;
         }
-        match event {
-            AudioEvent::Level(level) => self.overlay_model.level_rms = level,
-            AudioEvent::FatalDisconnect(kind) => {
-                let reason = match kind {
-                    cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => {
-                        "Микрофон отключён. Завершаю распознавание."
-                    }
-                    _ => "Сбой микрофона. Завершаю распознавание.",
-                };
-                self.stop_and_finalize_dictation(Some(reason));
+        match recordings::latest_unfinished() {
+            Ok(Some(recording)) => {
+                self.begin_asr(recording);
+                self.overlay_model.live_text.clear();
+                self.session_status = Some(OverlayPhase::Notice(
+                    "Запись распознана. Текст доступен в папке записей.".into(),
+                ));
+                self.begin_finalization(None);
             }
+            Ok(None) => self.show_status(OverlayPhase::Notice("Нет незавершённых записей".into())),
+            Err(error) => self.show_status(OverlayPhase::Error(format!(
+                "Не удалось открыть сохранённую запись: {error}"
+            ))),
         }
     }
 
-    fn on_asr_event(&mut self, ev: AsrUiEvent) {
-        match ev {
-            AsrUiEvent::Partial { session_id, text } => {
-                if session_id == self.active_session_id && self.active_cancel_flag.is_some() {
-                    self.overlay_model.live_text = text;
-                    if self.overlay_model.phase == OverlayPhase::Finalizing(None) {
-                        self.overlay.update(self.overlay_model.clone());
-                    }
+    fn open_recordings(&mut self) {
+        let path = recordings::folder().and_then(|folder| {
+            fs::create_dir_all(&folder)?;
+            Ok(folder)
+        });
+        match path {
+            Ok(folder) => {
+                let wide: Vec<u16> = folder
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let result = unsafe {
+                    ShellExecuteW(
+                        Some(self.hwnd),
+                        w!("open"),
+                        PCWSTR(wide.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if result.0 as isize <= 32 {
+                    self.show_status(OverlayPhase::Error(
+                        "Не удалось открыть папку записей".into(),
+                    ));
                 }
             }
-            AsrUiEvent::CommittedProgress {
-                session_id,
-                committed_text,
-                language,
-            } => {
-                if session_id == self.active_session_id && self.active_cancel_flag.is_some() {
-                    self.save_active_draft(&DraftSession::new(
-                        session_id,
-                        committed_text,
-                        language,
-                    ));
+            Err(error) => self.show_status(OverlayPhase::Error(error.to_string())),
+        }
+    }
+
+    fn on_asr_event(&mut self, event: AsrUiEvent) {
+        match event {
+            AsrUiEvent::Partial { session_id, text } => {
+                if session_id == self.active_session_id
+                    && matches!(
+                        self.state,
+                        DictationState::Capturing | DictationState::Recognizing { .. }
+                    )
+                {
+                    self.overlay_model.live_text = text;
+                    self.overlay.update(self.overlay_model.clone());
                 }
             }
             AsrUiEvent::Completed {
@@ -534,167 +688,143 @@ impl AppCoordinator {
                 text,
                 language,
             } => {
-                if session_id != self.active_session_id || self.active_cancel_flag.take().is_none()
-                {
+                if session_id != self.active_session_id {
                     return;
                 }
-                self.overlay.hide();
-
-                let tray_state = if self.paused {
-                    IconState::Paused
-                } else {
-                    IconState::Idle
+                let DictationState::Recognizing { paste_target } = self.state else {
+                    return;
                 };
-                self.tray
-                    .set_state(tray_state, &self.config.hotkey.display_label());
-
-                if text.trim().is_empty() {
-                    self.clear_active_draft();
-                    self.finish_finalization();
-                    return;
-                }
-
-                let finished = DraftSession::new(session_id, text, language);
-                self.history.push_session(
-                    session_id,
-                    &finished.committed_text,
-                    finished.language.clone(),
-                    finished.updated_at_unix_ms,
-                );
-                if self.history.save_default_location().is_ok() {
-                    self.clear_active_draft();
-                } else {
-                    self.save_active_draft(&finished);
-                    log_event(LogLevel::Error, "coordinator", "HistorySaveFailed");
-                    self.show_error(
-                        "Не удалось записать историю на диск. Текст доступен в меню трея.",
+                let transcript_saved = self.active_recording.as_ref().is_some_and(|recording| {
+                    recording.has_audio() && recording.save_text(&text).is_ok()
+                });
+                if !transcript_saved && !text.trim().is_empty() {
+                    self.session_status = Some(OverlayPhase::Error(
+                        "Не удалось записать TXT. WAV можно распознать повторно.".into(),
+                    ));
+                    log_event(
+                        LogLevel::Error,
+                        "storage",
+                        "Could not save final transcript",
                     );
                 }
-                if self.exit_requested {
-                    self.finish_finalization();
+                if text.trim().is_empty() {
+                    if matches!(self.session_status, Some(OverlayPhase::Notice(_))) {
+                        self.session_status = Some(OverlayPhase::Notice(
+                            "В записи нет распознанной речи".into(),
+                        ));
+                    }
+                    self.end_session();
                     return;
                 }
+                self.history.push_phrase(&text, language);
+                let history_saved =
+                    !self.config.persist_history || self.history.save_default_location().is_ok();
+                if transcript_saved
+                    && history_saved
+                    && let Some(path) = &self.draft_path
+                {
+                    let _ = DraftSession::clear(path);
+                }
 
-                let ev_tx = self.event_tx.clone();
+                let Some(target) = paste_target else {
+                    self.end_session();
+                    return;
+                };
+                self.overlay.hide();
+                self.state = DictationState::Pasting;
+                let tx = self.event_tx.clone();
                 let wake = WakeHwnd::from_hwnd(self.hwnd);
-                let text = finished.committed_text;
-                let paste =
-                    thread::Builder::new()
-                        .name("clipboard-paste".into())
-                        .spawn(move || {
-                            let outcome = paste_text_and_restore(wake.hwnd(), &text);
-                            let _ = ev_tx.send(InternalEvent::PasteFinished {
-                                session_id,
-                                outcome,
-                            });
-                            wake.post();
+                let target = target.0 as isize;
+                match thread::Builder::new()
+                    .name("clipboard-paste".into())
+                    .spawn(move || {
+                        let outcome = paste_text_and_restore(&text, HWND(target as *mut _));
+                        let _ = tx.send(InternalEvent::PasteFinished {
+                            session_id,
+                            outcome,
                         });
-                if paste.is_err() {
-                    log_event(LogLevel::Error, "coordinator", "PasteThreadStartFailed");
-                    self.finish_finalization();
-                    self.show_error("Не удалось начать вставку. Текст доступен в истории трея.");
+                        wake.post();
+                    }) {
+                    Ok(worker) => self.paste_worker = Some(worker),
+                    Err(error) => self.on_paste_finished(
+                        session_id,
+                        PasteOutcome::ClipboardLocked(error.to_string()),
+                    ),
                 }
             }
-            AsrUiEvent::Cancelled { session_id } => {
-                if session_id == self.active_session_id && self.active_cancel_flag.is_some() {
-                    self.cancel_dictation();
+            AsrUiEvent::Failed { session_id, error } if session_id == self.active_session_id => {
+                self.asr_failed = true;
+                let status =
+                    OverlayPhase::Error(format!("{error}. Звук доступен в папке записей."));
+                self.session_status = Some(status.clone());
+                if self.active_audio.is_none() {
+                    self.end_session();
+                } else {
+                    self.show_status(status);
                 }
             }
+            _ => {}
         }
     }
 
     fn on_paste_finished(&mut self, session_id: u64, outcome: PasteOutcome) {
-        if session_id != self.active_session_id || !self.is_finalizing {
+        if session_id != self.active_session_id {
             return;
         }
-        self.finish_finalization();
-        if let PasteOutcome::Failed(err) = outcome {
-            self.show_error(format!("{err}. Текст доступен в истории трея."));
-        }
-    }
-
-    fn recover_pending_draft(&mut self) -> bool {
-        let Some(draft) = &self.draft else {
-            return false;
-        };
-        match paths::history_file_path()
-            .and_then(|path| draft.recover_into_history(&mut self.history, &path))
-        {
-            Ok(recovered) => {
-                if recovered {
-                    log_event(LogLevel::Info, "coordinator", "DraftRecovered");
-                }
-                true
-            }
-            Err(err) => {
-                log_event(
-                    LogLevel::Error,
-                    "coordinator",
-                    format_args!("DraftRecoveryFailed {:?}", err.kind()),
-                );
-                false
-            }
-        }
-    }
-
-    fn save_active_draft(&self, draft: &DraftSession) {
-        if self.draft_available
-            && let Some(store) = &self.draft
-            && let Err(err) = store.save(draft)
-        {
+        self.join_paste_worker();
+        if let PasteOutcome::ClipboardLocked(error) = outcome {
             log_event(
-                LogLevel::Error,
-                "coordinator",
-                format_args!("DraftSaveFailed {:?}", err.kind()),
+                LogLevel::Warn,
+                "clipboard",
+                "Automatic paste or clipboard restore did not complete",
             );
+            self.session_status = Some(OverlayPhase::Error(error));
         }
+        self.end_session();
     }
 
-    fn clear_active_draft(&mut self) {
-        if std::mem::take(&mut self.draft_available)
-            && let Some(store) = &self.draft
-            && let Err(err) = store.clear()
-        {
-            log_event(
-                LogLevel::Error,
-                "coordinator",
-                format_args!("DraftClearFailed {:?}", err.kind()),
-            );
-        }
-    }
-
-    fn finish_finalization(&mut self) {
-        self.is_finalizing = false;
+    fn end_session(&mut self) {
+        self.active_cancel_flag = None;
+        self.active_recording = None;
+        self.capture_started_at = None;
+        self.capture_target = None;
+        self.state = DictationState::Idle;
+        self.set_tray_state();
         Win32KeyboardHook::mark_finalization_done();
-        if self.exit_requested {
-            unsafe { PostQuitMessage(0) };
+        self.overlay.hide();
+        if let Some(status) = self.session_status.take() {
+            self.show_status(status);
         }
     }
 
-    fn request_exit(&mut self) {
-        self.stop_mic_test();
-        self.exit_requested = true;
-        self.stop_and_finalize_dictation(None);
-        if !self.is_finalizing {
-            self.finish_finalization();
+    fn join_paste_worker(&mut self) {
+        if let Some(worker) = self.paste_worker.take() {
+            let _ = worker.join();
         }
     }
 
-    fn show_error(&mut self, message: impl Into<String>) {
+    fn show_status(&mut self, phase: OverlayPhase) {
         self.overlay_model = OverlayModel {
-            phase: OverlayPhase::Error(message.into()),
+            phase,
             level_rms: 0.0,
             live_text: String::new(),
             show_live_text: true,
         };
         self.overlay.update(self.overlay_model.clone());
-        self.error_hide_ticks = 90;
+        self.error_hide_ticks = 150;
     }
 
     fn on_settings_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::ConfigUpdated(new_cfg) => {
                 let autostart_changed = new_cfg.autostart != self.config.autostart;
+                let device_changed = new_cfg.input_device_id != self.config.input_device_id;
+                let hotkey_changed = new_cfg.hotkey != self.config.hotkey
+                    || new_cfg.trigger_mode != self.config.trigger_mode
+                    || new_cfg.hold_threshold_ms != self.config.hold_threshold_ms;
+                if hotkey_changed && self.state == DictationState::Capturing {
+                    self.cancel_dictation();
+                }
                 self.config = new_cfg.sanitized();
                 let _ = self.config.save_default_location();
 
@@ -705,20 +835,19 @@ impl AppCoordinator {
                 );
                 self.overlay_model.show_live_text = self.config.show_live_text;
 
-                let state = if self.paused {
-                    IconState::Paused
-                } else {
-                    IconState::Idle
-                };
-                self.tray
-                    .set_state(state, &self.config.hotkey.display_label());
+                self.set_tray_state();
 
-                if autostart_changed {
-                    let _ = sync_autostart(self.config.autostart);
+                if autostart_changed && let Err(error) = sync_autostart(self.config.autostart) {
+                    self.show_status(OverlayPhase::Error(format!(
+                        "Не удалось настроить автозапуск. {error}"
+                    )));
+                }
+                if device_changed && self.mic_test_audio.is_some() {
+                    self.start_mic_test();
                 }
             }
             SettingsAction::ToggleMicTest(enable) => {
-                if enable && self.recording_started_at.is_none() {
+                if enable {
                     self.start_mic_test();
                 } else {
                     self.stop_mic_test();
@@ -733,46 +862,48 @@ impl AppCoordinator {
                 self.settings.hide();
             }
             SettingsAction::ExitRequested => {
+                self.stop_mic_test();
                 if !self.config.first_run_completed {
                     self.config.first_run_completed = true;
                     let _ = self.config.save_default_location();
                 }
-                self.request_exit();
+                unsafe {
+                    PostQuitMessage(0);
+                }
             }
         }
     }
 
     fn start_mic_test(&mut self) {
-        self.stop_mic_test();
-        self.mic_test_id = self.mic_test_id.wrapping_add(1);
-        let test_id = self.mic_test_id;
-        let wake = WakeHwnd::from_hwnd(self.hwnd);
-        let events = self.event_tx.clone();
-
-        match AudioCaptureHandle::start(self.config.input_device_id.clone(), None, move |event| {
-            let _ = events.send(InternalEvent::MicTest(test_id, event));
-            wake.post();
-        }) {
+        drop(self.mic_test_audio.take());
+        if self.state != DictationState::Idle {
+            self.settings.set_mic_test_stopped();
+            return;
+        }
+        match AudioCaptureHandle::start(self.config.input_device_id.clone(), None) {
             Ok(h) => self.mic_test_audio = Some(h),
-            Err(_) => self.settings.set_mic_test_stopped(),
+            Err(error) => {
+                self.settings.set_mic_test_stopped();
+                self.show_status(OverlayPhase::Error(error));
+            }
         }
     }
 
     fn stop_mic_test(&mut self) {
-        if let Some(h) = self.mic_test_audio.take() {
-            h.stop();
-        }
+        drop(self.mic_test_audio.take());
         self.settings.set_mic_test_stopped();
     }
+}
 
-    fn on_mic_test_audio(&mut self, test_id: u64, event: AudioEvent) {
-        if test_id != self.mic_test_id || self.mic_test_audio.is_none() {
-            return;
+impl Drop for AppCoordinator {
+    fn drop(&mut self) {
+        if let Some(flag) = self.active_cancel_flag.take() {
+            flag.store(true, Ordering::Release);
         }
-        match event {
-            AudioEvent::Level(level) => self.settings.set_mic_level(level),
-            AudioEvent::FatalDisconnect(_) => self.stop_mic_test(),
+        if let Some(audio) = self.active_audio.take() {
+            audio.wait();
         }
+        self.join_paste_worker();
     }
 }
 

@@ -9,31 +9,26 @@ use crate::storage::paths;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LanguageMode {
+    #[serde(alias = "AutoAll", alias = "Uk")]
     Auto,
     Ru,
     En,
-    Uk,
-    AutoAll,
 }
 
 impl LanguageMode {
     /// Коды языков, передаваемые в `tinyasr::Session::new`.
-    /// `Auto` использует `ru + en`; `AutoAll` включает все три языка модели.
     pub fn tinyasr_langs(self) -> &'static [&'static str] {
         match self {
             LanguageMode::Auto => &["ru", "en"],
             LanguageMode::Ru => &["ru"],
             LanguageMode::En => &["en"],
-            LanguageMode::Uk => &["uk"],
-            LanguageMode::AutoAll => &["ru", "en", "uk"],
         }
     }
 
     pub fn start_lang(self) -> &'static str {
         match self {
-            LanguageMode::Auto | LanguageMode::AutoAll | LanguageMode::Ru => "ru",
+            LanguageMode::Auto | LanguageMode::Ru => "ru",
             LanguageMode::En => "en",
-            LanguageMode::Uk => "uk",
         }
     }
 
@@ -42,19 +37,11 @@ impl LanguageMode {
             LanguageMode::Auto => "Авто (RU + EN)",
             LanguageMode::Ru => "Русский (RU)",
             LanguageMode::En => "English (EN)",
-            LanguageMode::Uk => "Українська (UK)",
-            LanguageMode::AutoAll => "Авто (RU + EN + UK)",
         }
     }
 
-    pub fn all() -> [LanguageMode; 5] {
-        [
-            LanguageMode::Auto,
-            LanguageMode::Ru,
-            LanguageMode::En,
-            LanguageMode::Uk,
-            LanguageMode::AutoAll,
-        ]
+    pub fn all() -> [LanguageMode; 3] {
+        [LanguageMode::Auto, LanguageMode::Ru, LanguageMode::En]
     }
 }
 
@@ -71,6 +58,7 @@ pub struct UserConfig {
     pub show_live_text: bool,
     pub sound_cues: bool,
     pub autostart: bool,
+    pub persist_history: bool,
 }
 
 impl Default for UserConfig {
@@ -86,6 +74,7 @@ impl Default for UserConfig {
             show_live_text: true,
             sound_cues: true,
             autostart: false,
+            persist_history: true,
         }
     }
 }
@@ -94,6 +83,7 @@ impl UserConfig {
     pub fn sanitized(mut self) -> Self {
         self.version = 1;
         self.hold_threshold_ms = self.hold_threshold_ms.clamp(150, 1000);
+        self.hotkey = self.hotkey.normalized();
         if !self.hotkey.is_valid() {
             self.hotkey = HotkeyBinding::default();
         }
@@ -158,37 +148,40 @@ mod tests {
         assert_eq!(s.hold_threshold_ms, 150);
         assert_eq!(s.hotkey, HotkeyBinding::default());
         assert_eq!(s.trigger_mode, TriggerMode::Hybrid);
-        assert_eq!(s.language_mode, LanguageMode::Auto);
-    }
-
-    #[test]
-    fn legacy_auto_keeps_other_settings_and_uses_two_languages() {
-        let cfg: UserConfig = serde_json::from_str(
-            r#"{"language_mode":"Auto","sound_cues":false,"first_run_completed":true}"#,
-        )
-        .unwrap();
-        assert!(!cfg.sound_cues);
-        assert!(cfg.first_run_completed);
-        assert_eq!(cfg.language_mode.tinyasr_langs(), &["ru", "en"]);
-        assert_eq!(cfg.language_mode.label_ru(), "Авто (RU + EN)");
-        assert_eq!(LanguageMode::AutoAll.tinyasr_langs(), &["ru", "en", "uk"]);
-        assert_eq!(LanguageMode::AutoAll.label_ru(), "Авто (RU + EN + UK)");
     }
 
     #[test]
     fn roundtrip_save_and_load() {
         let path = temp_path("config.json");
-        let cfg = UserConfig {
+        let mut cfg = UserConfig {
             first_run_completed: true,
             language_mode: LanguageMode::Ru,
             sound_cues: false,
             ..Default::default()
         };
         cfg.save_to(&path).expect("save config");
+        cfg.language_mode = LanguageMode::En;
+        cfg.save_to(&path).expect("replace config");
 
         let loaded = UserConfig::load_from(&path);
         assert_eq!(loaded, cfg);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn older_language_preferences_keep_the_other_settings() {
+        for language in ["Uk", "AutoAll"] {
+            let json = format!(
+                r#"{{"language_mode":"{language}","sound_cues":false,"first_run_completed":true}}"#
+            );
+            let config: UserConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(config.language_mode, LanguageMode::Auto);
+            assert!(!config.sound_cues);
+            assert!(config.first_run_completed);
+        }
+        assert_eq!(LanguageMode::Auto.tinyasr_langs(), &["ru", "en"]);
+        assert_eq!(LanguageMode::Ru.tinyasr_langs(), &["ru"]);
+        assert_eq!(LanguageMode::En.tinyasr_langs(), &["en"]);
     }
 }

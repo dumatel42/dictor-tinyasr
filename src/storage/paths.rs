@@ -1,12 +1,13 @@
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const APP_DIR_NAME: &str = "TinyASR Desktop";
-static WRITE_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
 /// Возвращает каталог хранения пользовательских данных в `%APPDATA%\TinyASR Desktop\`.
 /// Никогда не использует каталог расположения `.exe`.
@@ -34,30 +35,26 @@ pub fn log_file_path() -> io::Result<PathBuf> {
     Ok(app_data_dir()?.join("app.log"))
 }
 
-pub(super) fn unix_time_ms() -> u64 {
+pub fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_millis() as u64)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
+/// Атомарная запись файла через временный файл в той же директории.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let (tmp, mut file) = loop {
-        let id = WRITE_ID.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp-{}-{id}", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    };
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let id = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = written.and_then(|()| fs::rename(&tmp, path));
+    let result = result.and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
-        let _ = fs::remove_file(tmp);
+        let _ = fs::remove_file(&tmp);
     }
     result
 }

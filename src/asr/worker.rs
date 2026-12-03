@@ -1,27 +1,34 @@
+use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, select_biased, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use tinyasr::{Event, Options, Session, Word};
 
 use crate::asr::engine::AsrEngine;
 use crate::asr::formatting::{append_words, compose_with_prefix};
 use crate::storage::config::LanguageMode;
+use crate::storage::draft::DraftSession;
+use crate::storage::logger::{LogLevel, log_event};
+use crate::storage::recordings::{Recording, RecordingReader};
 
 pub enum AsrCommand {
     StartSession {
         session_id: u64,
         language_mode: LanguageMode,
         cancel_flag: Arc<AtomicBool>,
-        audio: Receiver<Vec<f32>>,
+        recording: Arc<Recording>,
+        draft_path: Option<PathBuf>,
     },
     FinishSession {
         session_id: u64,
     },
     CancelSession {
         session_id: u64,
+        draft_path: Option<PathBuf>,
     },
     Shutdown,
 }
@@ -32,11 +39,6 @@ pub enum AsrUiEvent {
         session_id: u64,
         text: String,
     },
-    CommittedProgress {
-        session_id: u64,
-        committed_text: String,
-        language: Option<String>,
-    },
     Completed {
         session_id: u64,
         text: String,
@@ -44,6 +46,10 @@ pub enum AsrUiEvent {
     },
     Cancelled {
         session_id: u64,
+    },
+    Failed {
+        session_id: u64,
+        error: String,
     },
 }
 
@@ -83,27 +89,26 @@ impl Drop for AsrWorkerHandle {
 struct ActiveSession<'m> {
     id: u64,
     session: Session<'m>,
-    audio: Option<Receiver<Vec<f32>>>,
-    committed_prefix: String,
-    committed_has_any: bool,
+    committed: String,
+    has_committed: bool,
+    draft_path: Option<PathBuf>,
+    draft_len: usize,
+    next_checkpoint: Instant,
     open: Vec<Word>,
     tail: Vec<Word>,
     last_lang: Option<String>,
     cancel_flag: Arc<AtomicBool>,
+    recording: Arc<Recording>,
+    reader: RecordingReader,
 }
 
 impl<'m> ActiveSession<'m> {
-    fn apply_events(&mut self, events: Vec<Event>, emit: &dyn Fn(AsrUiEvent)) -> bool {
-        let previous_prefix_len = self.committed_prefix.len();
+    fn apply_events(&mut self, events: Vec<Event>) -> bool {
         let mut changed = false;
         for ev in events {
             match ev {
                 Event::Commit(words) => {
-                    append_words(
-                        &mut self.committed_prefix,
-                        &mut self.committed_has_any,
-                        &words,
-                    );
+                    append_words(&mut self.committed, &mut self.has_committed, &words);
                     self.open.clear();
                     self.tail.clear();
                     changed = true;
@@ -119,31 +124,62 @@ impl<'m> ActiveSession<'m> {
                 Event::Eou { .. } => {}
             }
         }
-        if self.committed_prefix.len() > previous_prefix_len
-            && !self.committed_prefix.trim().is_empty()
-        {
-            emit(AsrUiEvent::CommittedProgress {
-                session_id: self.id,
-                committed_text: self.committed_prefix.clone(),
-                language: self.last_lang.clone(),
-            });
-        }
         changed
     }
 
-    fn push_samples(&mut self, samples: &[f32], emit: &dyn Fn(AsrUiEvent)) {
-        let events = self.session.push(samples);
-        if self.apply_events(events, emit) {
-            emit(AsrUiEvent::Partial {
-                session_id: self.id,
-                text: compose_with_prefix(
-                    &self.committed_prefix,
-                    self.committed_has_any,
-                    &self.open,
-                    &self.tail,
-                ),
-            });
+    fn current_text(&self) -> String {
+        let start = self
+            .committed
+            .char_indices()
+            .rev()
+            .nth(360)
+            .map_or(0, |(idx, _)| idx);
+        compose_with_prefix(
+            &self.committed[start..],
+            self.has_committed,
+            &self.open,
+            &self.tail,
+        )
+    }
+
+    fn checkpoint_draft(&mut self, force: bool) {
+        let Some(path) = &self.draft_path else { return };
+        let now = Instant::now();
+        if self.committed.len() == self.draft_len || (!force && now < self.next_checkpoint) {
+            return;
         }
+        self.next_checkpoint = now + Duration::from_secs(1);
+        if DraftSession::checkpoint(path, self.id, &self.committed, self.last_lang.clone()).is_ok()
+        {
+            self.draft_len = self.committed.len();
+        } else {
+            log_event(
+                LogLevel::Warn,
+                "draft",
+                "Could not save the committed transcript checkpoint",
+            );
+        }
+    }
+
+    fn advance_from_disk(&mut self) -> io::Result<Option<bool>> {
+        let Some(samples) = self.reader.read(&self.recording)? else {
+            return Ok(None);
+        };
+        let events = self.session.push(&samples);
+        Ok(Some(self.apply_events(events)))
+    }
+
+    fn report_read_failure(&self, error: io::Error, emit: &dyn Fn(AsrUiEvent)) {
+        let mut message = format!("Не удалось прочитать запись: {error}");
+        let partial =
+            compose_with_prefix(&self.committed, self.has_committed, &self.open, &self.tail);
+        if !partial.is_empty() && self.recording.save_partial(&partial).is_ok() {
+            message.push_str(". Промежуточный текст сохранён");
+        }
+        emit(AsrUiEvent::Failed {
+            session_id: self.id,
+            error: message,
+        });
     }
 }
 
@@ -153,36 +189,57 @@ fn run_worker_loop(
     emit: Box<dyn Fn(AsrUiEvent) + Send + Sync>,
 ) {
     let models = engine.models().clone();
-    let cpu_profile = engine.cpu_profile();
     let mut active: Option<ActiveSession<'_>> = None;
+    let low_cpu = engine.cpu_profile().low_cpu;
 
     loop {
-        let command = if let Some(cur) = active.as_mut()
-            && let Some(audio) = &cur.audio
-        {
-            select_biased! {
-                recv(rx) -> cmd => cmd,
-                recv(audio) -> samples => {
-                    match samples {
-                        Ok(samples) if !cur.cancel_flag.load(Ordering::Acquire) => {
-                            cur.push_samples(&samples, &*emit);
-                        }
-                        Ok(_) => {},
-                        Err(_) => cur.audio = None,
-                    }
-                    continue;
-                }
+        let command = if let Some(cur) = active.as_ref() {
+            let wait = if cur.reader.has_samples(&cur.recording) {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(15)
+            };
+            match rx.recv_timeout(wait) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => None,
             }
         } else {
-            rx.recv()
+            let Ok(command) = rx.recv() else { break };
+            Some(command)
         };
-        let Ok(cmd) = command else { break };
+        let Some(cmd) = command else {
+            if let Some(cur) = active.as_mut() {
+                if cur.cancel_flag.load(Ordering::Acquire) {
+                    cur.checkpoint_draft(true);
+                    emit(AsrUiEvent::Cancelled { session_id: cur.id });
+                    active = None;
+                    continue;
+                }
+                match cur.advance_from_disk() {
+                    Ok(Some(true)) => emit(AsrUiEvent::Partial {
+                        session_id: cur.id,
+                        text: cur.current_text(),
+                    }),
+                    Ok(_) => {}
+                    Err(error) => {
+                        cur.report_read_failure(error, &emit);
+                        active = None;
+                    }
+                }
+                if let Some(cur) = active.as_mut() {
+                    cur.checkpoint_draft(false);
+                }
+            }
+            continue;
+        };
         match cmd {
             AsrCommand::StartSession {
                 session_id,
                 language_mode,
                 cancel_flag,
-                audio,
+                recording,
+                draft_path,
             } => {
                 if cancel_flag.load(Ordering::Acquire) {
                     emit(AsrUiEvent::Cancelled { session_id });
@@ -194,19 +251,23 @@ fn run_worker_loop(
                     clock: Some(Box::new(move || t0.elapsed().as_secs_f64())),
                     decode_rtf: 0.1,
                     beam: tinyasr::DEFAULT_BEAM,
-                    low_cpu: cpu_profile.low_cpu,
+                    low_cpu,
                 };
                 let session = Session::new(&models, language_mode.tinyasr_langs(), opts);
                 active = Some(ActiveSession {
                     id: session_id,
                     session,
-                    audio: Some(audio),
-                    committed_prefix: String::new(),
-                    committed_has_any: false,
+                    committed: String::new(),
+                    has_committed: false,
+                    draft_path,
+                    draft_len: 0,
+                    next_checkpoint: Instant::now(),
                     open: Vec::new(),
                     tail: Vec::new(),
                     last_lang: Some(language_mode.start_lang().to_string()),
                     cancel_flag,
+                    recording,
+                    reader: RecordingReader::default(),
                 });
             }
             AsrCommand::FinishSession { session_id } => {
@@ -217,36 +278,49 @@ fn run_worker_loop(
                     active = Some(cur);
                     continue;
                 }
-                // Capture has stopped. Drain everything the preprocessor accepted before finish().
-                if let Some(audio) = cur.audio.take() {
-                    for samples in audio {
-                        if cur.cancel_flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        cur.push_samples(&samples, &*emit);
+                let ready = loop {
+                    if cur.cancel_flag.load(Ordering::Acquire) {
+                        cur.checkpoint_draft(true);
+                        emit(AsrUiEvent::Cancelled { session_id });
+                        break false;
                     }
-                }
-                if cur.cancel_flag.load(Ordering::Acquire) {
-                    emit(AsrUiEvent::Cancelled { session_id });
+                    match cur.advance_from_disk() {
+                        Ok(Some(_)) => cur.checkpoint_draft(false),
+                        Ok(None) => break true,
+                        Err(error) => {
+                            cur.report_read_failure(error, &emit);
+                            break false;
+                        }
+                    }
+                };
+                if !ready {
                     continue;
                 }
                 let events = cur.session.finish();
-                cur.apply_events(events, &*emit);
+                cur.apply_events(events);
+                cur.checkpoint_draft(true);
+                let final_text = cur.committed;
                 let lang = cur
                     .last_lang
                     .or_else(|| Some(cur.session.lang().to_string()));
                 emit(AsrUiEvent::Completed {
                     session_id,
-                    text: cur.committed_prefix,
+                    text: final_text,
                     language: lang,
                 });
             }
-            AsrCommand::CancelSession { session_id } => {
+            AsrCommand::CancelSession {
+                session_id,
+                draft_path,
+            } => {
                 if let Some(cur) = &active
                     && cur.id == session_id
                 {
                     active = None;
                     emit(AsrUiEvent::Cancelled { session_id });
+                }
+                if let Some(path) = draft_path {
+                    let _ = DraftSession::clear(&path);
                 }
             }
             AsrCommand::Shutdown => {

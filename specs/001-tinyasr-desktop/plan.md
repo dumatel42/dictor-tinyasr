@@ -89,7 +89,6 @@ specs/001-tinyasr-desktop/
 
 ```text
 Cargo.toml                               # Корень проекта (LTO thin, panic=abort, opt-level=3)
-.cargo/config.toml                       # Статическая линковка CRT (+crt-static, без VCRUNTIME140.dll)
 build.rs                                 # Вшивание Windows-манифеста (DPI PerMonitorV2, ComCtl32 v6) и проверка наличия моделей
 LICENSE                                  # GNU GPL v3.0 or later (наследуется от tinyasr)
 NOTICE                                   # Указание исходного коммита dkaraush/tinyasr и Silero VAD

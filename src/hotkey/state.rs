@@ -1,8 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::hotkey::binding::{
-    HotkeyBinding, ModifierKey, TriggerMode, VK_ESCAPE, VK_LWIN, VK_RWIN,
-};
+use crate::hotkey::binding::{HotkeyBinding, TriggerMode, VK_ESCAPE, VK_LWIN, VK_RWIN};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DictationPhase {
@@ -96,17 +94,19 @@ impl HotkeyStateMachine {
         self.capturing = capturing;
     }
 
-    pub fn begin_finalization(&mut self) {
-        if self.phase != DictationPhase::Idle {
-            self.phase = DictationPhase::Finalizing;
-        }
-    }
-
     pub fn mark_finalization_done(&mut self) {
         if self.phase == DictationPhase::Finalizing {
             self.phase = DictationPhase::Idle;
-            self.wait_release_after_cancel = self.is_combo_active();
         }
+    }
+
+    pub fn hold_finalization(&mut self) {
+        self.phase = DictationPhase::Finalizing;
+    }
+
+    pub fn abort_recording(&mut self) {
+        self.phase = DictationPhase::Idle;
+        self.wait_release_after_cancel = self.any_binding_key_pressed();
     }
 
     /// Периодический тик таймера: переводит `RecordingHoldPending` -> `RecordingPushToTalk`
@@ -125,15 +125,13 @@ impl HotkeyStateMachine {
         self.wait_release_after_cancel = false;
     }
 
-    /// Очищает «залипшие» в состоянии Idle неподавленные клавиши (например, после Win+L или UAC),
-    /// если физически они уже отпущены по `is_physically_down`.
-    pub fn sync_stale_idle_keys(&mut self, is_physically_down: impl Fn(u32) -> bool) {
-        if self.phase != DictationPhase::Idle || self.pressed_vks.is_empty() {
+    pub fn sync_stale_idle_keys(&mut self, is_down: impl Fn(u32) -> bool) {
+        if self.phase != DictationPhase::Idle {
             return;
         }
         self.pressed_vks
-            .retain(|vk| self.suppressed_vks.contains(vk) || is_physically_down(*vk));
-        if self.pressed_vks.is_empty() {
+            .retain(|vk| self.suppressed_vks.contains(vk) || is_down(*vk));
+        if self.wait_release_after_cancel && !self.any_binding_key_pressed() {
             self.wait_release_after_cancel = false;
         }
     }
@@ -143,56 +141,55 @@ impl HotkeyStateMachine {
             return HookOutcome::pass();
         }
 
+        let was_active = self.is_combo_active();
         if ev.is_down {
-            self.pressed_vks.insert(ev.vk);
+            if !self.pressed_vks.insert(ev.vk) {
+                return HookOutcome {
+                    suppress_key: self.suppressed_vks.contains(&ev.vk),
+                    ..HookOutcome::pass()
+                };
+            }
         } else {
             self.pressed_vks.remove(&ev.vk);
         }
 
-        if self.wait_release_after_cancel && !self.is_combo_active() {
+        if self.wait_release_after_cancel && !self.any_binding_key_pressed() {
             self.wait_release_after_cancel = false;
         }
-
-        // Если соответствующее нажатие было подавлено (например, LWin в Ctrl+Win),
-        // отпускание тоже обязано быть подавлено, но переход состояния всё равно учитываем.
-        if !ev.is_down && self.suppressed_vks.remove(&ev.vk) {
-            let cmd = self.handle_release_state_transitions();
+        if !ev.is_down {
             return HookOutcome {
-                suppress_key: true,
+                suppress_key: self.suppressed_vks.remove(&ev.vk),
                 mask_win_start_menu: false,
-                command: cmd,
+                command: self.handle_release_state_transitions(),
             };
         }
 
         if self.capturing {
-            return HookOutcome::pass();
+            self.suppressed_vks.insert(ev.vk);
+            return HookOutcome {
+                suppress_key: true,
+                ..HookOutcome::pass()
+            };
         }
 
         // Esc отменяет активную диктовку в любом состоянии записи.
-        if ev.is_down
-            && ev.vk == VK_ESCAPE
+        if ev.vk == VK_ESCAPE
             && matches!(
                 self.phase,
                 DictationPhase::RecordingHoldPending { .. }
                     | DictationPhase::RecordingPushToTalk
                     | DictationPhase::RecordingHandsFree { .. }
+                    | DictationPhase::Finalizing
             )
         {
-            self.phase = DictationPhase::Idle;
-            self.wait_release_after_cancel = self.is_combo_active();
+            if self.phase != DictationPhase::Finalizing {
+                self.abort_recording();
+            }
+            self.suppressed_vks.insert(VK_ESCAPE);
             return HookOutcome {
                 suppress_key: true,
                 mask_win_start_menu: false,
                 command: Some(HotkeyCommand::CancelRecording),
-            };
-        }
-
-        if !ev.is_down {
-            let cmd = self.handle_release_state_transitions();
-            return HookOutcome {
-                suppress_key: false,
-                mask_win_start_menu: false,
-                command: cmd,
             };
         }
 
@@ -201,7 +198,7 @@ impl HotkeyStateMachine {
             return HookOutcome::pass();
         }
 
-        if !self.is_combo_active() {
+        if was_active || !self.is_combo_active() {
             return HookOutcome::pass();
         }
 
@@ -242,10 +239,10 @@ impl HotkeyStateMachine {
                 waiting_all_released: true,
             }
             | DictationPhase::Finalizing => {
-                let suppress = self.should_suppress_trigger_repeat(ev.vk);
+                let (suppress_key, mask_win_start_menu) = self.decide_win_suppression(ev.vk);
                 HookOutcome {
-                    suppress_key: suppress,
-                    mask_win_start_menu: false,
+                    suppress_key,
+                    mask_win_start_menu,
                     command: None,
                 }
             }
@@ -254,12 +251,7 @@ impl HotkeyStateMachine {
 
     fn handle_release_state_transitions(&mut self) -> Option<HotkeyCommand> {
         match self.phase {
-            DictationPhase::RecordingHoldPending { started_at_ms } => {
-                // Если отпустили любую часть комбинации: проверяем длительность
-                // Note: release timestamp проверяем через on_tick или на отпускании?
-                // Так как handle_release не получает now_ms, вызов on_tick(now_ms)
-                // делается ДО handle_release в on_key; здесь остаётся короткое нажатие!
-                let _ = started_at_ms;
+            DictationPhase::RecordingHoldPending { .. } => {
                 if !self.is_combo_active() {
                     let all_released = !self.any_binding_key_pressed();
                     self.phase = DictationPhase::RecordingHandsFree {
@@ -295,11 +287,11 @@ impl HotkeyStateMachine {
         if !self.binding.is_valid() {
             return false;
         }
-        let mods_ok = self.binding.modifiers.iter().all(|req| {
-            self.pressed_vks
-                .iter()
-                .any(|&vk| ModifierKey::from_vk(vk) == Some(*req))
-        });
+        let mods_ok = self
+            .binding
+            .modifiers
+            .iter()
+            .all(|req| self.pressed_vks.iter().any(|&vk| req.matches_vk(vk)));
         let key_ok = match self.binding.key {
             Some(k) => self.pressed_vks.contains(&k),
             None => true,
@@ -308,9 +300,10 @@ impl HotkeyStateMachine {
     }
 
     fn any_binding_key_pressed(&self) -> bool {
-        let any_mod = self.pressed_vks.iter().any(|&vk| {
-            ModifierKey::from_vk(vk).is_some_and(|m| self.binding.modifiers.contains(&m))
-        });
+        let any_mod = self
+            .pressed_vks
+            .iter()
+            .any(|&vk| self.binding.modifiers.iter().any(|key| key.matches_vk(vk)));
         let key = self
             .binding
             .key
@@ -320,7 +313,6 @@ impl HotkeyStateMachine {
 
     /// Логика подавления меню «Пуск» и нежелательного ввода основной клавиши.
     fn decide_win_suppression(&mut self, trigger_vk: u32) -> (bool, bool) {
-        let uses_win = self.binding.modifiers.contains(&ModifierKey::Win);
         let is_win_vk = matches!(trigger_vk, VK_LWIN | VK_RWIN);
 
         if is_win_vk {
@@ -330,8 +322,10 @@ impl HotkeyStateMachine {
 
         // Если триггером стала не-Win клавиша (например, Ctrl при уже зажатом Win),
         // Win_Down уже ушёл системе — нужен маскирующий сигнал от открытия «Пуска».
-        let win_already_down = uses_win
-            && (self.pressed_vks.contains(&VK_LWIN) || self.pressed_vks.contains(&VK_RWIN));
+        let win_already_down = [VK_LWIN, VK_RWIN].into_iter().any(|vk| {
+            self.pressed_vks.contains(&vk)
+                && self.binding.modifiers.iter().any(|key| key.matches_vk(vk))
+        });
 
         // Если назначена основная (не-модификаторная) клавиша, например Space или F9, подавляем её ввод в окно.
         if self.binding.key == Some(trigger_vk) {
@@ -340,17 +334,6 @@ impl HotkeyStateMachine {
         }
 
         (false, win_already_down)
-    }
-
-    fn should_suppress_trigger_repeat(&mut self, vk: u32) -> bool {
-        let is_win_bound =
-            matches!(vk, VK_LWIN | VK_RWIN) && self.binding.modifiers.contains(&ModifierKey::Win);
-        if is_win_bound || self.binding.key == Some(vk) {
-            self.suppressed_vks.insert(vk);
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -367,7 +350,7 @@ impl HotkeyStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hotkey::binding::{VK_LCONTROL, VK_SPACE};
+    use crate::hotkey::binding::{ModifierKey, VK_LCONTROL, VK_RCONTROL, VK_SPACE};
 
     fn key(vk: u32, is_down: bool, now_ms: u64) -> KeyInputEvent {
         KeyInputEvent {
@@ -433,23 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn external_finish_waits_for_release_before_allowing_another_dictation() {
-        let mut sm = HotkeyStateMachine::new(HotkeyBinding::default(), TriggerMode::Toggle, 300);
-        sm.handle(key(VK_LCONTROL, true, 10));
-        let start = sm.handle(key(VK_LWIN, true, 20));
-        assert_eq!(start.command, Some(HotkeyCommand::StartRecording));
-        sm.begin_finalization();
-        assert_eq!(sm.phase(), DictationPhase::Finalizing);
-        sm.mark_finalization_done();
-        assert_eq!(sm.handle(key(VK_LWIN, true, 35)).command, None);
-        assert!(sm.handle(key(VK_LWIN, false, 40)).suppress_key);
-        assert_eq!(
-            sm.handle(key(VK_LWIN, true, 50)).command,
-            Some(HotkeyCommand::StartRecording)
-        );
-    }
-
-    #[test]
     fn win_first_masks_start_menu_and_single_win_passes_through() {
         let mut sm = HotkeyStateMachine::new(HotkeyBinding::default(), TriggerMode::Hybrid, 300);
 
@@ -466,6 +432,17 @@ mod tests {
         let ctrl_down = sm.handle(key(VK_LCONTROL, true, 115));
         assert!(ctrl_down.mask_win_start_menu);
         assert_eq!(ctrl_down.command, Some(HotkeyCommand::StartRecording));
+    }
+
+    #[test]
+    fn default_hotkey_only_uses_left_modifiers() {
+        let mut sm = HotkeyStateMachine::new(HotkeyBinding::default(), TriggerMode::Hybrid, 300);
+        sm.handle(key(VK_RCONTROL, true, 10));
+        assert_eq!(sm.handle(key(VK_LWIN, true, 20)), HookOutcome::pass());
+        sm.handle(key(VK_LWIN, false, 30));
+        sm.handle(key(VK_RCONTROL, false, 40));
+        sm.handle(key(VK_LCONTROL, true, 50));
+        assert_eq!(sm.handle(key(VK_RWIN, true, 60)), HookOutcome::pass());
     }
 
     #[test]

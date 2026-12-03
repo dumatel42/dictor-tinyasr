@@ -4,3 +4,4 @@ pub mod draft;
 pub mod history;
 pub mod logger;
 pub mod paths;
+pub mod recordings;

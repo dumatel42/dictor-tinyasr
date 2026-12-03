@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VIRTUAL_KEY,
@@ -47,8 +48,17 @@ impl Win32KeyboardHook {
         });
         drop(guard);
 
-        let hhook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
-            .map_err(|e| format!("Не удалось установить WH_KEYBOARD_LL: {e}"))?;
+        let module = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("Не удалось получить модуль приложения: {e}"))?;
+        let hhook = unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(ll_keyboard_proc),
+                Some(module.into()),
+                0,
+            )
+        }
+        .map_err(|e| format!("Не удалось установить WH_KEYBOARD_LL: {e}"))?;
 
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
@@ -63,9 +73,9 @@ impl Win32KeyboardHook {
                     {
                         let now_ms = shared.t0.elapsed().as_millis() as u64;
                         shared.sm.on_tick(now_ms);
-                        shared.sm.sync_stale_idle_keys(|vk| unsafe {
-                            (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
-                        });
+                        shared
+                            .sm
+                            .sync_stale_idle_keys(|vk| unsafe { GetAsyncKeyState(vk as i32) < 0 });
                     }
                 }
             })
@@ -93,11 +103,19 @@ impl Win32KeyboardHook {
         }
     }
 
-    pub fn begin_finalization() {
+    pub fn mark_finalization_done() {
         if let Ok(mut guard) = HOOK_STATE.lock()
             && let Some(shared) = guard.as_mut()
         {
-            shared.sm.begin_finalization();
+            shared.sm.mark_finalization_done();
+        }
+    }
+
+    pub fn hold_finalization() {
+        if let Ok(mut guard) = HOOK_STATE.lock()
+            && let Some(shared) = guard.as_mut()
+        {
+            shared.sm.hold_finalization();
         }
     }
 
@@ -109,11 +127,11 @@ impl Win32KeyboardHook {
         })
     }
 
-    pub fn mark_finalization_done() {
+    pub fn abort_recording() {
         if let Ok(mut guard) = HOOK_STATE.lock()
             && let Some(shared) = guard.as_mut()
         {
-            shared.sm.mark_finalization_done();
+            shared.sm.abort_recording();
         }
     }
 
@@ -122,6 +140,15 @@ impl Win32KeyboardHook {
         if let Ok(mut guard) = HOOK_STATE.lock()
             && let Some(shared) = guard.as_mut()
         {
+            if tx.is_some()
+                && !matches!(
+                    shared.sm.phase(),
+                    DictationPhase::Idle | DictationPhase::Finalizing
+                )
+            {
+                shared.sm.abort_recording();
+                let _ = shared.tx.send(HotkeyCommand::CancelRecording);
+            }
             shared.sm.set_capturing(tx.is_some());
             shared.capture_tx = tx;
         }
@@ -186,39 +213,29 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             let is_injected = (info.flags.0 & LLKHF_INJECTED.0) != 0;
             let vk = info.vkCode;
 
-            let (suppress, mask_win, cmd) = {
+            let (suppress, mask_win) = {
                 let mut guard = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(shared) = guard.as_mut() {
+                    let outcome = shared.sm.handle(KeyInputEvent {
+                        vk,
+                        is_down,
+                        is_injected,
+                        now_ms: shared.t0.elapsed().as_millis() as u64,
+                    });
                     if let Some(cap_tx) = &shared.capture_tx
                         && !is_injected
                     {
                         let _ = cap_tx.send((vk, is_down));
-                        // При записи хоткея в настройках подавляем Win, чтобы не открывался Пуск.
-                        let sup = matches!(vk, 0x5B | 0x5C);
-                        (sup, false, None)
-                    } else {
-                        let now_ms = shared.t0.elapsed().as_millis() as u64;
-                        let outcome = shared.sm.handle(KeyInputEvent {
-                            vk,
-                            is_down,
-                            is_injected,
-                            now_ms,
-                        });
-                        if let Some(cmd) = outcome.command {
-                            let _ = shared.tx.send(cmd);
-                        }
-                        (
-                            outcome.suppress_key,
-                            outcome.mask_win_start_menu,
-                            outcome.command,
-                        )
                     }
+                    if let Some(cmd) = outcome.command {
+                        let _ = shared.tx.send(cmd);
+                    }
+                    (outcome.suppress_key, outcome.mask_win_start_menu)
                 } else {
-                    (false, false, None)
+                    (false, false)
                 }
             };
 
-            let _ = cmd;
             if mask_win {
                 inject_start_menu_mask();
             }

@@ -17,12 +17,16 @@ use windows::core::PCWSTR;
 pub const CMD_OPEN_SETTINGS: usize = 1001;
 pub const CMD_TOGGLE_PAUSE: usize = 1002;
 pub const CMD_EXIT: usize = 1003;
+const CMD_OPEN_RECORDINGS: usize = 1004;
+const CMD_RECOVER_RECORDING: usize = 1005;
 pub const CMD_HISTORY_BASE: usize = 2000;
 
 pub enum TrayAction {
     OpenSettings,
     TogglePause,
     CopyHistory(usize),
+    OpenRecordings,
+    RecoverRecording,
     Exit,
 }
 
@@ -158,6 +162,8 @@ impl TrayController {
 
             let open_w = wide_null("Настройки...");
             let hist_w = wide_null("Последние фразы (копировать)");
+            let recordings_w = wide_null("Открыть папку записей");
+            let recovery_w = wide_null("Распознать последнюю незавершённую запись");
             let pause_w = wide_null("Пауза перехвата");
             let exit_w = wide_null("Выход");
 
@@ -169,6 +175,18 @@ impl TrayController {
                 PCWSTR(hist_w.as_ptr()),
             );
             let pause_flag = if paused { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_OPEN_RECORDINGS,
+                PCWSTR(recordings_w.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_RECOVER_RECORDING,
+                PCWSTR(recovery_w.as_ptr()),
+            );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING | pause_flag,
@@ -203,11 +221,13 @@ impl TrayController {
             match chosen {
                 CMD_OPEN_SETTINGS => Some(TrayAction::OpenSettings),
                 CMD_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
+                CMD_OPEN_RECORDINGS => Some(TrayAction::OpenRecordings),
+                CMD_RECOVER_RECORDING => Some(TrayAction::RecoverRecording),
                 CMD_EXIT => Some(TrayAction::Exit),
                 id if id >= CMD_HISTORY_BASE && id < CMD_HISTORY_BASE + history.len() => {
                     let idx = id - CMD_HISTORY_BASE;
                     if let Some(item) = history.get(idx) {
-                        let _ = copy_text_to_clipboard(self.hwnd, &item.text);
+                        let _ = copy_text_to_clipboard(&item.text);
                     }
                     Some(TrayAction::CopyHistory(idx))
                 }
