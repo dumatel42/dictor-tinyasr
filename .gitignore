@@ -1,6 +1,7 @@
 # Rust build artifacts
 /target/
-/dist/
+/dist/*
+!/dist/dictor.exe
 *.rs.bk
 *.rlib
 *.pdb

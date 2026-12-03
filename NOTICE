@@ -1,24 +1,55 @@
-TinyASR Desktop
-Copyright (C) 2026 TinyASR Desktop Contributors
+Dictor (tinyasr-desktop)
+Copyright (C) 2026 Mikhail Sokolskii and TinyASR Desktop Contributors
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
 the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
 
-Third-Party Components:
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License for more details (LICENSE).
+
+================================================================================
+Third-Party Components, Models & License Notices
+================================================================================
 
 1. tinyasr (https://github.com/dkaraush/tinyasr)
+   Author: dkaraush
    Pinned commit: 074a32767c4e9a1088355399156372b38ee09354
    License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
-   Includes the en-ru-uk Zipformer2 model weights (assets/models/en-ru-uk.tzf.gz).
+   Vendored source: vendor/tinyasr/ (with verbatim vendor/tinyasr/LICENSE)
+   Embedded model: assets/models/en-ru-uk.tzf.gz (Zipformer2, 63M params, int4)
+   Training dataset attribution (per upstream tinyasr): trained primarily on
+   YODAS v3 (https://huggingface.co/datasets/espnet/yodas3, ESPnet, CC BY 3.0).
 
 2. Silero VAD (https://github.com/snakers4/silero-vad)
+   Copyright (c) 2020-present Silero Team
    License: MIT License
-   Included as assets/models/silero_vad.onnx.gz via tinyasr.
+   Embedded model: assets/models/silero_vad.onnx.gz (redistributed via tinyasr)
 
 3. Symphonia and symphonia-opus
-   https://github.com/pdeljanov/Symphonia
-   https://crates.io/crates/symphonia-opus
-   License: Mozilla Public License 2.0
-   The exact versions of the decoders are recorded in Cargo.lock.
+   - https://github.com/pdeljanov/Symphonia
+   - https://crates.io/crates/symphonia-opus
+   License: Mozilla Public License 2.0 (MPL-2.0)
+   Notice under MPL-2.0 Section 3.3: The MPL-2.0 covered source code for the
+   pinned versions recorded in Cargo.lock may be obtained in Source Code Form
+   under the terms of the Mozilla Public License v2.0 from the upstream
+   repositories and crates.io links listed above.
+
+4. cpal (0.18.2) and hound (3.5.1, dev/test dependency)
+   - https://github.com/RustAudio/cpal
+   - https://github.com/ruuda/hound
+   License: Apache License, Version 2.0
+
+5. windows (windows-rs), crossbeam-channel, serde, serde_json, flate2,
+   embed-resource, and remaining Cargo dependencies
+   Licensed under Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, Unicode-3.0,
+   Zlib, 0BSD, and/or Unlicense (all compatible with GPL-3.0-or-later).
+   Note: crossbeam-channel 0.5.17 includes a LICENSE-THIRD-PARTY notice under
+   CC BY 3.0 for matching.go reference material.
+
+Full dependency inventory and verbatim third-party license texts
+(Apache-2.0, MIT, MPL-2.0) are included in THIRD_PARTY_LICENSES.md.
+Exact locked versions of every Rust crate are recorded in Cargo.lock.

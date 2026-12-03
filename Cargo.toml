@@ -3,7 +3,11 @@ name = "tinyasr-desktop"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Dictor — offline Russian and English speech recognition for Windows"
+description = "Dictor — offline Windows speech-to-text and audio transcription in Rust powered by tinyasr (Zipformer2 en-ru-uk + Silero VAD)"
+repository = "https://github.com/sefga/dictor-tinyasr"
+readme = "README.md"
+keywords = ["tinyasr", "zipformer", "speech-to-text", "asr", "windows"]
+categories = ["multimedia::audio", "accessibility"]
 
 [[bin]]
 name = "dictor"

@@ -15,6 +15,7 @@ BEGIN
             VALUE "FileDescription", "Dictor"
             VALUE "OriginalFilename", "dictor.exe"
             VALUE "ProductName", "Dictor"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Dictor / TinyASR Desktop Contributors (GPL-3.0-or-later)"
             VALUE "FileVersion", "0.1.0"
         END
     END
