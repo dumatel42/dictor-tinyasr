@@ -1,0 +1,40 @@
+{
+  "active": true,
+  "taskScope": "002-resilience-and-weak-cpu: Устранить buffer underrun/overrun на слабых ПК, вынести ресемплинг и прямую подачу в ASR из аудио-коллбэка, добавить auto low_cpu, Авто (RU+EN), инкрементальный черновик, финализацию при обрыве микрофона, лимит 15 мин и многоформатное восстановление буфера обмена",
+  "phase": "AWAITING_MANUAL_ACCEPTANCE",
+  "featureDir": "specs/002-resilience-and-weak-cpu",
+  "allowedFiles": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "src/storage/mod.rs",
+    "src/storage/paths.rs",
+    "src/storage/config.rs",
+    "src/storage/draft.rs",
+    "src/storage/logger.rs",
+    "src/audio/capture.rs",
+    "src/asr/engine.rs",
+    "src/asr/formatting.rs",
+    "src/asr/worker.rs",
+    "src/clipboard/paste.rs",
+    "src/app/coordinator.rs",
+    "specs/002-resilience-and-weak-cpu/**",
+    ".specify/state.json"
+  ],
+  "verificationRequired": [
+    "cargo clippy --no-deps --all-targets -- -D warnings",
+    "cargo test",
+    "cargo test --release",
+    "cargo build --release (size <= 50 MB, zero non-system DLLs via dumpbin)",
+    "Manual quickstart acceptance on weak PC / live mic / screenshot / crash recovery"
+  ],
+  "verificationEvidence": {
+    "clippy": "PASS (exit 0, 0 crate warnings)",
+    "cargo_test_debug": "PASS (23 unit + 1 integration tests passed, 0 failed)",
+    "cargo_test_release": "PASS (23 unit + 1 integration tests passed, 0 failed)",
+    "cargo_build_release": "PASS (36880896 bytes / 35.17 MiB <= 50 MB)",
+    "dumpbin_dependents": "PASS (only standard Windows OS DLLs, zero VCRUNTIME140.dll)",
+    "manual_quickstart_acceptance": "NOT VERIFIED (requires live weak PC, physical mic unplug, Win+Shift+S screenshot, and Task Manager kill)"
+  },
+  "tasksCompleted": 15,
+  "tasksTotal": 16
+}

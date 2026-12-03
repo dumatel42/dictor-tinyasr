@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+*.rs.bk
+*.rlib
+*.pdb
+
+# Downloaded compressed models (fetched via scripts/fetch-models.ps1)
+/assets/models/*.gz
+/assets/models/*.tmp
+
+# Vendored upstream tinyasr (fetched deterministically via scripts/fetch-models.ps1)
+/vendor/tinyasr/
+
+# OS / IDE / Agent local files
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+.vscode/
+.idea/
+.agents/
