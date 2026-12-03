@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
-use tinyasr::{Event, Options, Session, Word};
+use tinyasr::{Event, Models, Options, Session, Word};
 
 use crate::asr::engine::AsrEngine;
 use crate::asr::formatting::{append_words, compose_with_prefix};
@@ -16,6 +16,11 @@ use crate::storage::logger::{LogLevel, log_event};
 use crate::storage::recordings::{Recording, RecordingReader};
 
 pub enum AsrCommand {
+    TranscribeFile {
+        path: PathBuf,
+        language: LanguageMode,
+        cancel: Arc<AtomicBool>,
+    },
     StartSession {
         session_id: u64,
         language_mode: LanguageMode,
@@ -35,6 +40,8 @@ pub enum AsrCommand {
 
 #[derive(Clone, Debug)]
 pub enum AsrUiEvent {
+    FileProgress(u32),
+    FileFinished(Result<Option<String>, String>),
     Partial {
         session_id: u64,
         text: String,
@@ -183,6 +190,25 @@ impl<'m> ActiveSession<'m> {
     }
 }
 
+pub(super) fn speech_session(
+    models: &Models,
+    language: LanguageMode,
+    low_cpu: bool,
+) -> Session<'_> {
+    let started = Instant::now();
+    Session::new(
+        models,
+        language.tinyasr_langs(),
+        Options {
+            start_lang: language.start_lang().to_string(),
+            clock: Some(Box::new(move || started.elapsed().as_secs_f64())),
+            decode_rtf: 0.1,
+            beam: tinyasr::DEFAULT_BEAM,
+            low_cpu,
+        },
+    )
+}
+
 fn run_worker_loop(
     engine: AsrEngine,
     rx: Receiver<AsrCommand>,
@@ -234,6 +260,29 @@ fn run_worker_loop(
             continue;
         };
         match cmd {
+            AsrCommand::TranscribeFile {
+                path,
+                language,
+                cancel,
+            } => {
+                if active.is_some() {
+                    emit(AsrUiEvent::FileFinished(Err(
+                        "Сначала завершите диктовку.".into()
+                    )));
+                    continue;
+                }
+                let result = super::file::transcribe(
+                    &models,
+                    &path,
+                    language,
+                    low_cpu,
+                    &cancel,
+                    |progress| {
+                        emit(AsrUiEvent::FileProgress(progress));
+                    },
+                );
+                emit(AsrUiEvent::FileFinished(result));
+            }
             AsrCommand::StartSession {
                 session_id,
                 language_mode,
@@ -245,15 +294,7 @@ fn run_worker_loop(
                     emit(AsrUiEvent::Cancelled { session_id });
                     continue;
                 }
-                let t0 = Instant::now();
-                let opts = Options {
-                    start_lang: language_mode.start_lang().to_string(),
-                    clock: Some(Box::new(move || t0.elapsed().as_secs_f64())),
-                    decode_rtf: 0.1,
-                    beam: tinyasr::DEFAULT_BEAM,
-                    low_cpu,
-                };
-                let session = Session::new(&models, language_mode.tinyasr_langs(), opts);
+                let session = speech_session(&models, language_mode, low_cpu);
                 active = Some(ActiveSession {
                     id: session_id,
                     session,

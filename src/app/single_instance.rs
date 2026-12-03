@@ -39,7 +39,7 @@ pub fn acquire_or_notify_existing() -> Result<InstanceCheck, String> {
     let name = wide_null("Local\\TinyASRDesktopSingleInstance");
     unsafe {
         let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()))
-            .map_err(|error| format!("Не удалось проверить запуск TinyASR. {error}"))?;
+            .map_err(|error| format!("Не удалось проверить запуск Диктора. {error}"))?;
 
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let class_w = wide_null(CONTROLLER_WINDOW_CLASS);

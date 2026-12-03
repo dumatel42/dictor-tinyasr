@@ -2,6 +2,12 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-changed=assets/dictor.rc");
+    println!("cargo:rerun-if-changed=assets/dictor.ico");
+    embed_resource::compile("assets/dictor.rc", embed_resource::NONE)
+        .manifest_required()
+        .expect("compile Dictor icon and version resource");
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
 
     // Встраиваем Windows-манифест (Common Controls v6 + PerMonitorV2 DPI).

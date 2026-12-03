@@ -1,8 +1,14 @@
+use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject, GetDC, ReleaseDC,
 };
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, LoadIconW};
+use windows::core::PCWSTR;
+
+pub fn app_icon(instance: HINSTANCE) -> HICON {
+    unsafe { LoadIconW(Some(instance), PCWSTR(101_usize as *const u16)) }.unwrap_or_default()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconState {

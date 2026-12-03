@@ -34,6 +34,7 @@ use crate::storage::logger::{LogLevel, log_event};
 use crate::storage::paths;
 use crate::storage::recordings::{self, Recording};
 use crate::ui::icon::IconState;
+use crate::ui::import::{ImportAction, ImportWindow};
 use crate::ui::overlay::{OverlayModel, OverlayPhase, OverlayWindow};
 use crate::ui::settings::{HOTKEY_CAPTURE_RX, SettingsAction, SettingsWindow};
 use crate::ui::tray::{TrayAction, TrayController};
@@ -88,6 +89,7 @@ enum InternalEvent {
     Hotkey(HotkeyCommand),
     Asr(AsrUiEvent),
     Settings(SettingsAction),
+    Import(ImportAction),
     PasteFinished {
         session_id: u64,
         outcome: PasteOutcome,
@@ -131,7 +133,7 @@ pub fn run_application(engine: AsrEngine) -> Result<(), String> {
         let hwnd = CreateWindowExW(
             Default::default(),
             PCWSTR(class_w.as_ptr()),
-            PCWSTR(wide_null("TinyASR Desktop Controller").as_ptr()),
+            w!("Dictor Controller"),
             Default::default(),
             0,
             0,
@@ -155,7 +157,9 @@ pub fn run_application(engine: AsrEngine) -> Result<(), String> {
                 continue;
             }
             // Позволяем стандартную Tab-навигацию внутри окна настроек
-            if IsDialogMessageW(app.settings.hwnd(), &msg).as_bool() {
+            if IsDialogMessageW(app.settings.hwnd(), &msg).as_bool()
+                || IsDialogMessageW(app.import.hwnd(), &msg).as_bool()
+            {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -177,6 +181,8 @@ struct AppCoordinator {
     tray: TrayController,
     overlay: OverlayWindow,
     settings: SettingsWindow,
+    import: ImportWindow,
+    import_cancel: Option<Arc<AtomicBool>>,
     _hook: Win32KeyboardHook,
 
     asr: AsrWorkerHandle,
@@ -282,6 +288,15 @@ impl AppCoordinator {
 
         let overlay = OverlayWindow::create()?;
         let settings = SettingsWindow::create(config.clone(), set_tx)?;
+        let (import_tx, import_rx) = unbounded();
+        spawn_wake_bridge(
+            "import-bridge",
+            import_rx,
+            event_tx.clone(),
+            wake,
+            InternalEvent::Import,
+        )?;
+        let import = ImportWindow::create(import_tx)?;
 
         Ok(Self {
             hwnd,
@@ -295,6 +310,8 @@ impl AppCoordinator {
             tray,
             overlay,
             settings,
+            import,
+            import_cancel: None,
             _hook: hook,
             asr,
             active_audio: None,
@@ -351,6 +368,7 @@ impl AppCoordinator {
                 {
                     match act {
                         TrayAction::OpenSettings => self.settings.show(&self.config),
+                        TrayAction::ImportAudio => self.import.show(self.config.language_mode),
                         TrayAction::TogglePause => self.toggle_pause(),
                         TrayAction::CopyHistory(_) => {}
                         TrayAction::OpenRecordings => self.open_recordings(),
@@ -391,6 +409,7 @@ impl AppCoordinator {
                 InternalEvent::Hotkey(cmd) => self.on_hotkey_command(cmd),
                 InternalEvent::Asr(asrev) => self.on_asr_event(asrev),
                 InternalEvent::Settings(sact) => self.on_settings_action(sact),
+                InternalEvent::Import(action) => self.on_import_action(action),
                 InternalEvent::PasteFinished {
                     session_id,
                     outcome,
@@ -453,7 +472,7 @@ impl AppCoordinator {
 
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
-        Win32KeyboardHook::set_paused(self.paused);
+        Win32KeyboardHook::set_paused(self.paused || self.import_cancel.is_some());
         if self.paused && self.state == DictationState::Capturing {
             self.cancel_dictation();
         }
@@ -462,7 +481,11 @@ impl AppCoordinator {
 
     fn on_hotkey_command(&mut self, cmd: HotkeyCommand) {
         match cmd {
-            HotkeyCommand::StartRecording if !self.paused && self.state == DictationState::Idle => {
+            HotkeyCommand::StartRecording
+                if !self.paused
+                    && self.import_cancel.is_none()
+                    && self.state == DictationState::Idle =>
+            {
                 self.stop_mic_test();
                 self.start_dictation();
             }
@@ -619,7 +642,7 @@ impl AppCoordinator {
     }
 
     fn recover_recording(&mut self) {
-        if self.state != DictationState::Idle {
+        if self.state != DictationState::Idle || self.import_cancel.is_some() {
             return;
         }
         match recordings::latest_unfinished() {
@@ -672,6 +695,12 @@ impl AppCoordinator {
 
     fn on_asr_event(&mut self, event: AsrUiEvent) {
         match event {
+            AsrUiEvent::FileProgress(percent) => self.import.progress(percent),
+            AsrUiEvent::FileFinished(result) => {
+                self.import_cancel = None;
+                Win32KeyboardHook::set_paused(self.paused);
+                self.import.finish(result);
+            }
             AsrUiEvent::Partial { session_id, text } => {
                 if session_id == self.active_session_id
                     && matches!(
@@ -816,6 +845,11 @@ impl AppCoordinator {
 
     fn on_settings_action(&mut self, action: SettingsAction) {
         match action {
+            SettingsAction::OpenImport => self.import.show(self.config.language_mode),
+            SettingsAction::DroppedAudio(path) => {
+                self.import.show(self.config.language_mode);
+                self.on_import_action(ImportAction::Drop(path));
+            }
             SettingsAction::ConfigUpdated(new_cfg) => {
                 let autostart_changed = new_cfg.autostart != self.config.autostart;
                 let device_changed = new_cfg.input_device_id != self.config.input_device_id;
@@ -874,9 +908,67 @@ impl AppCoordinator {
         }
     }
 
+    fn on_import_action(&mut self, action: ImportAction) {
+        match action {
+            ImportAction::Choose => match self.import.choose() {
+                Ok(Some(path)) => self.start_file_import(path),
+                Ok(None) => {}
+                Err(error) => self.import.report(&error),
+            },
+            ImportAction::Drop(Ok(path)) => self.start_file_import(path),
+            ImportAction::Drop(Err(error)) => self.import.report(&error),
+            ImportAction::Cancel => {
+                if let Some(flag) = &self.import_cancel {
+                    flag.store(true, Ordering::Release);
+                    self.import.report("Отмена распознавания…");
+                }
+            }
+            ImportAction::Copy => match self.import.copy() {
+                Ok(()) => self.import.report("Текст скопирован."),
+                Err(error) => self.import.report(&error),
+            },
+            ImportAction::Save => match self.import.save() {
+                Ok(true) => self.import.report("Текст сохранён в TXT."),
+                Ok(false) => {}
+                Err(error) => self.import.report(&error),
+            },
+        }
+    }
+
+    fn start_file_import(&mut self, path: PathBuf) {
+        if self.import_cancel.is_some() {
+            self.import.report(
+                "Файл уже обрабатывается. Дождитесь результата или отмените распознавание.",
+            );
+            return;
+        }
+        if self.state != DictationState::Idle {
+            self.import.report("Сначала завершите диктовку.");
+            return;
+        }
+
+        self.stop_mic_test();
+        Win32KeyboardHook::set_paused(true);
+        Win32KeyboardHook::abort_recording();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.import_cancel = Some(cancel.clone());
+        self.import.progress(0);
+        self.import.set_busy(true);
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        self.import.report(&format!("Распознаю {name}…"));
+        self.asr.send(AsrCommand::TranscribeFile {
+            path,
+            language: self.import.language(),
+            cancel,
+        });
+    }
+
     fn start_mic_test(&mut self) {
         drop(self.mic_test_audio.take());
-        if self.state != DictationState::Idle {
+        if self.state != DictationState::Idle || self.import_cancel.is_some() {
             self.settings.set_mic_test_stopped();
             return;
         }
@@ -897,6 +989,9 @@ impl AppCoordinator {
 
 impl Drop for AppCoordinator {
     fn drop(&mut self) {
+        if let Some(flag) = self.import_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
         if let Some(flag) = self.active_cancel_flag.take() {
             flag.store(true, Ordering::Release);
         }

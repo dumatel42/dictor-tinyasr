@@ -16,3 +16,9 @@ Third-Party Components:
 2. Silero VAD (https://github.com/snakers4/silero-vad)
    License: MIT License
    Included as assets/models/silero_vad.onnx.gz via tinyasr.
+
+3. Symphonia and symphonia-opus
+   https://github.com/pdeljanov/Symphonia
+   https://crates.io/crates/symphonia-opus
+   License: Mozilla Public License 2.0
+   The exact versions of the decoders are recorded in Cargo.lock.

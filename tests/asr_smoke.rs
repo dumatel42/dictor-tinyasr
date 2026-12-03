@@ -45,6 +45,108 @@ fn embedded_en_ru_uk_model_loads_and_processes_silence_cleanly() {
 }
 
 #[test]
+fn import_handles_stereo_wav_cancel_and_invalid_file() {
+    let dir = std::env::temp_dir().join(format!("dictor-import-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let valid = dir.join("тишина.wav");
+    let invalid = dir.join("повреждённый.wav");
+    let mut wav = hound::WavWriter::create(
+        &valid,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for _ in 0..(2 * 44_100) {
+        wav.write_sample(0_i16).unwrap();
+    }
+    wav.finalize().unwrap();
+    std::fs::write(&invalid, b"not a WAV").unwrap();
+    let checksum_input = std::fs::read(&valid).unwrap();
+
+    let engine = AsrEngine::load_embedded().expect("load model");
+    let (tx, rx) = unbounded();
+    let worker = AsrWorkerHandle::spawn(
+        engine,
+        Box::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    );
+    let import = |path, cancelled| {
+        worker.send(AsrCommand::TranscribeFile {
+            path,
+            language: LanguageMode::Ru,
+            cancel: Arc::new(AtomicBool::new(cancelled)),
+        });
+        loop {
+            if let AsrUiEvent::FileFinished(result) =
+                rx.recv_timeout(Duration::from_secs(30)).unwrap()
+            {
+                break result;
+            }
+        }
+    };
+    assert_eq!(import(valid.clone(), false).unwrap(), Some(String::new()));
+    assert_eq!(import(valid.clone(), true).unwrap(), None);
+    assert!(import(invalid.clone(), false).is_err());
+    assert_eq!(std::fs::read(&valid).unwrap(), checksum_input);
+
+    std::fs::remove_file(valid).unwrap();
+    std::fs::remove_file(invalid).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires local recordings in the formats being checked"]
+fn offline_file_import_recognizes_speech_across_formats() {
+    let dir = std::env::var_os("DICTOR_AUDIO_FIXTURES").expect("path to fixture directory");
+    let expected = std::env::var("DICTOR_AUDIO_EXPECTED").expect("expected text");
+    let engine = AsrEngine::load_embedded().expect("load model");
+    let (tx, rx) = unbounded();
+    let worker = AsrWorkerHandle::spawn(
+        engine,
+        Box::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    );
+    let mut fixtures: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .collect();
+    fixtures.sort();
+    assert!(!fixtures.is_empty());
+    for path in fixtures {
+        let before = std::fs::read(&path).unwrap();
+        worker.send(AsrCommand::TranscribeFile {
+            path: path.clone(),
+            language: LanguageMode::Ru,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        loop {
+            if let AsrUiEvent::FileFinished(result) =
+                rx.recv_timeout(Duration::from_secs(30)).unwrap()
+            {
+                let text = result
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+                    .unwrap();
+                eprintln!("{}: {text}", path.file_name().unwrap().to_string_lossy());
+                assert!(
+                    text.to_lowercase().contains(&expected.to_lowercase()),
+                    "{}",
+                    path.display()
+                );
+                break;
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
 #[ignore = "requires a local 16 kHz mono PCM fixture"]
 fn embedded_worker_streams_and_finalizes_speech() {
     let path = std::env::var_os("TINYASR_TEST_PCM16").expect("path to raw PCM signed 16-bit LE");
@@ -106,6 +208,7 @@ fn embedded_worker_streams_and_finalizes_speech() {
             AsrUiEvent::Partial { .. } => {}
             AsrUiEvent::Cancelled { .. } => panic!("speech session was cancelled"),
             AsrUiEvent::Failed { error, .. } => panic!("{error}"),
+            AsrUiEvent::FileProgress(_) | AsrUiEvent::FileFinished(_) => unreachable!(),
         }
     };
     let first_partial = first_partial.expect("no preview before finalization");

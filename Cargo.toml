@@ -3,7 +3,11 @@ name = "tinyasr-desktop"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Offline Russian and English dictation for Windows"
+description = "Dictor — offline Russian and English speech recognition for Windows"
+
+[[bin]]
+name = "dictor"
+path = "src/main.rs"
 
 [dependencies]
 tinyasr = { path = "vendor/tinyasr" }
@@ -12,6 +16,14 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 crossbeam-channel = "0.5"
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "aiff", "alac", "caf", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+symphonia-opus = "0.1.1"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+hound = "3.5.1"
 
 [dependencies.windows]
 version = "0.61"
@@ -32,6 +44,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

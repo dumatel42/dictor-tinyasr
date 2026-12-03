@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::PCWSTR;
 
 fn show_error_box(msg: &str) {
-    let title: Vec<u16> = "TinyASR Desktop — Ошибка"
+    let title: Vec<u16> = "Диктор — Ошибка"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();

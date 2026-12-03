@@ -12,15 +12,15 @@ use windows::Win32::UI::Controls::{
     PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::DragAcceptFiles;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBS_DROPDOWNLIST, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GWLP_USERDATA, GetWindowLongPtrW, HMENU, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE,
-    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
-    WM_COMMAND, WM_CREATE,
-    WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CBS_DROPDOWNLIST, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetWindowLongPtrW, HMENU, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DROPFILES, WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -43,6 +43,7 @@ const IDC_CHK_SOUND: isize = 109;
 const IDC_CHK_AUTOSTART: isize = 110;
 const IDC_BTN_MINIMIZE: isize = 111;
 const IDC_BTN_EXIT: isize = 112;
+const IDC_BTN_IMPORT: isize = 113;
 
 const BN_CLICKED: u32 = 0;
 const CBN_SELCHANGE: u32 = 1;
@@ -60,6 +61,8 @@ pub enum SettingsAction {
     ToggleMicTest(bool),
     MinimizedToTray,
     ExitRequested,
+    OpenImport,
+    DroppedAudio(Result<std::path::PathBuf, String>),
 }
 
 pub struct SettingsWindow {
@@ -95,7 +98,7 @@ fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn create_ui_font(dpi: u32) -> HFONT {
+pub(super) fn create_ui_font(dpi: u32) -> HFONT {
     use windows::Win32::Graphics::Gdi::{
         CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
         FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS,
@@ -122,11 +125,11 @@ fn create_ui_font(dpi: u32) -> HFONT {
     }
 }
 
-struct ChildFactory {
-    parent: HWND,
-    hinst: HINSTANCE,
-    font: HFONT,
-    dpi: i32,
+pub(super) struct ChildFactory {
+    pub parent: HWND,
+    pub hinst: HINSTANCE,
+    pub font: HFONT,
+    pub dpi: i32,
 }
 
 impl ChildFactory {
@@ -134,7 +137,7 @@ impl ChildFactory {
         (v * self.dpi) / 96
     }
 
-    unsafe fn make(
+    pub(super) unsafe fn make(
         &self,
         class: &str,
         text: &str,
@@ -172,7 +175,7 @@ impl ChildFactory {
         }
     }
 
-    unsafe fn label(&self, text: &str, rect: [i32; 4]) -> HWND {
+    pub(super) unsafe fn label(&self, text: &str, rect: [i32; 4]) -> HWND {
         unsafe { self.make("STATIC", text, 0, rect, 0) }
     }
 }
@@ -189,20 +192,21 @@ impl SettingsWindow {
             };
             let _ = InitCommonControlsEx(&icc);
 
-            let hinst: HMODULE = GetModuleHandleW(None)
-                .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+            let hinst: HMODULE =
+                GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
             let class_w = wide_null(SETTINGS_CLASS);
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(settings_wnd_proc),
                 hInstance: hinst.into(),
+                hIcon: super::icon::app_icon(hinst.into()),
                 hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut _),
                 lpszClassName: PCWSTR(class_w.as_ptr()),
                 ..Default::default()
             };
             RegisterClassExW(&wc);
 
-            let title = wide_null("TinyASR Desktop — Настройки");
+            let title = wide_null("Диктор — Настройки");
             let state = Rc::new(RefCell::new(SettingsState {
                 config: initial_config,
                 devices: list_input_devices(),
@@ -401,12 +405,12 @@ fn sync_controls_from_state(st: &SettingsState) {
     unsafe {
         let banner_text = if st.config.first_run_completed {
             format!(
-                "TinyASR Desktop — автономная диктовка на русском и английском.\r\nНажмите {} в поле ввода.",
+                "Диктор — автономная диктовка на русском и английском.\r\nНажмите {} в поле ввода.",
                 st.config.hotkey.display_label()
             )
         } else {
             format!(
-                "Добро пожаловать в TinyASR Desktop!\r\nДля диктовки зажмите {} (или коротко нажмите для режима «свободные руки»).",
+                "Добро пожаловать в Диктор!\r\nДля диктовки зажмите {} (или коротко нажмите для режима «свободные руки»).",
                 st.config.hotkey.display_label()
             )
         };
@@ -420,7 +424,12 @@ fn sync_controls_from_state(st: &SettingsState) {
             .iter()
             .position(|&m| m == st.config.trigger_mode)
             .unwrap_or(0);
-        let _ = SendMessageW(st.hwnd_mode_combo, CB_SETCURSEL, Some(WPARAM(mode_idx)), None);
+        let _ = SendMessageW(
+            st.hwnd_mode_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(mode_idx)),
+            None,
+        );
 
         const CB_RESETCONTENT: u32 = 0x014B;
         let _ = SendMessageW(st.hwnd_mic_combo, CB_RESETCONTENT, None, None);
@@ -455,7 +464,12 @@ fn sync_controls_from_state(st: &SettingsState) {
             .iter()
             .position(|&l| l == st.config.language_mode)
             .unwrap_or(0);
-        let _ = SendMessageW(st.hwnd_lang_combo, CB_SETCURSEL, Some(WPARAM(lang_idx)), None);
+        let _ = SendMessageW(
+            st.hwnd_lang_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(lang_idx)),
+            None,
+        );
 
         let set_chk = |hwnd: HWND, checked: bool| {
             let v = if checked { BST_CHECKED } else { BST_UNCHECKED };
@@ -500,8 +514,13 @@ unsafe extern "system" fn settings_wnd_proc(
                     st.hwnd_banner = cf.label("", [18, 14, 450, 42]);
 
                     cf.label("Горячая клавиша:", [18, 72, 150, 22]);
-                    st.hwnd_hotkey_label =
-                        cf.make("STATIC", "Ctrl + Win", 0x00001000, [175, 70, 165, 24], IDC_HOTKEY_DISPLAY);
+                    st.hwnd_hotkey_label = cf.make(
+                        "STATIC",
+                        "Ctrl + Win",
+                        0x00001000,
+                        [175, 70, 165, 24],
+                        IDC_HOTKEY_DISPLAY,
+                    );
                     st.hwnd_hotkey_btn = cf.make(
                         "BUTTON",
                         "Изменить...",
@@ -602,6 +621,13 @@ unsafe extern "system" fn settings_wnd_proc(
 
                     cf.make(
                         "BUTTON",
+                        "Распознать аудио…",
+                        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
+                        [18, 396, 152, 32],
+                        IDC_BTN_IMPORT,
+                    );
+                    cf.make(
+                        "BUTTON",
                         "Свернуть в трей",
                         (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
                         [175, 396, 150, 32],
@@ -616,6 +642,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     );
 
                     sync_controls_from_state(&st);
+                    DragAcceptFiles(hwnd, true);
                 }
 
                 let _ = SetWindowPos(
@@ -629,6 +656,17 @@ unsafe extern "system" fn settings_wnd_proc(
                 );
                 LRESULT(0)
             }
+            WM_DROPFILES => {
+                let path = super::import::dropped_file(wparam);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SettingsState>;
+                if let Some(state) = ptr.as_ref() {
+                    let _ = state
+                        .borrow()
+                        .action_tx
+                        .send(SettingsAction::DroppedAudio(path));
+                }
+                LRESULT(0)
+            }
             WM_COMMAND => {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SettingsState>;
                 if ptr.is_null() {
@@ -638,9 +676,8 @@ unsafe extern "system" fn settings_wnd_proc(
                 let notif = ((wparam.0 >> 16) & 0xFFFF) as u32;
 
                 let mut st = (&*ptr).borrow_mut();
-                let is_checked = |h: HWND| {
-                    SendMessageW(h, BM_GETCHECK, None, None).0 == BST_CHECKED as isize
-                };
+                let is_checked =
+                    |h: HWND| SendMessageW(h, BM_GETCHECK, None, None).0 == BST_CHECKED as isize;
                 match (id, notif) {
                     (IDC_HOTKEY_CHANGE, BN_CLICKED) => {
                         if !st.capturing_hotkey {
@@ -684,15 +721,15 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     (IDC_MIC_TEST_BTN, BN_CLICKED) => {
                         st.mic_testing = !st.mic_testing;
-                        let txt = wide_null(if st.mic_testing { "Стоп" } else { "Проверить" });
+                        let txt = wide_null(if st.mic_testing {
+                            "Стоп"
+                        } else {
+                            "Проверить"
+                        });
                         let _ = SetWindowTextW(st.hwnd_mic_btn, PCWSTR(txt.as_ptr()));
                         if !st.mic_testing {
-                            let _ = SendMessageW(
-                                st.hwnd_mic_meter,
-                                PBM_SETPOS,
-                                Some(WPARAM(0)),
-                                None,
-                            );
+                            let _ =
+                                SendMessageW(st.hwnd_mic_meter, PBM_SETPOS, Some(WPARAM(0)), None);
                         }
                         let _ = st
                             .action_tx
@@ -731,6 +768,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     (IDC_BTN_EXIT, BN_CLICKED) => {
                         let _ = st.action_tx.send(SettingsAction::ExitRequested);
                     }
+                    (IDC_BTN_IMPORT, BN_CLICKED) => {
+                        let _ = st.action_tx.send(SettingsAction::OpenImport);
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -743,7 +783,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 {
                     state.capturing_hotkey = false;
                     Win32KeyboardHook::set_capture_channel(None);
-                    let _ = HOTKEY_CAPTURE_RX.lock().map(|mut receiver| *receiver = None);
+                    let _ = HOTKEY_CAPTURE_RX
+                        .lock()
+                        .map(|mut receiver| *receiver = None);
                     reset_hotkey_labels(&state);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)

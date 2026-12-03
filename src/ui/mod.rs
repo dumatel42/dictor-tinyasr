@@ -1,4 +1,5 @@
 pub mod icon;
+pub mod import;
 pub mod overlay;
 pub mod settings;
 pub mod tray;

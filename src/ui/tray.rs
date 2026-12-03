@@ -3,14 +3,15 @@ use crate::storage::history::HistoryItem;
 use crate::ui::WM_APP_TRAY_CALLBACK;
 use crate::ui::icon::{IconState, create_status_icon};
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, HICON, HMENU, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_NULL,
+    AppendMenuW, CopyIcon, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, HICON, HMENU,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_NULL,
 };
 use windows::core::PCWSTR;
 
@@ -19,6 +20,7 @@ pub const CMD_TOGGLE_PAUSE: usize = 1002;
 pub const CMD_EXIT: usize = 1003;
 const CMD_OPEN_RECORDINGS: usize = 1004;
 const CMD_RECOVER_RECORDING: usize = 1005;
+const CMD_IMPORT_AUDIO: usize = 1006;
 pub const CMD_HISTORY_BASE: usize = 2000;
 
 pub enum TrayAction {
@@ -27,6 +29,7 @@ pub enum TrayAction {
     CopyHistory(usize),
     OpenRecordings,
     RecoverRecording,
+    ImportAudio,
     Exit,
 }
 
@@ -67,7 +70,12 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
 
 impl TrayController {
     pub fn install(hwnd: HWND) -> Result<Self, String> {
-        let icon_idle = create_status_icon(IconState::Idle)?;
+        let icon_idle = unsafe {
+            GetModuleHandleW(None)
+                .and_then(|instance| CopyIcon(super::icon::app_icon(instance.into())))
+        }
+        .ok()
+        .map_or_else(|| create_status_icon(IconState::Idle), Ok)?;
         let icon_listening = create_status_icon(IconState::Listening)?;
         let icon_paused = create_status_icon(IconState::Paused)?;
 
@@ -80,7 +88,7 @@ impl TrayController {
             hIcon: icon_idle,
             ..Default::default()
         };
-        copy_wide_slice(&mut nid.szTip, "TinyASR Desktop — Готов к диктовке");
+        copy_wide_slice(&mut nid.szTip, "Диктор — Готов к диктовке");
 
         unsafe {
             if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
@@ -107,18 +115,9 @@ impl TrayController {
         }
         self.current_state = state;
         let (hicon, tip) = match state {
-            IconState::Idle => (
-                self.icon_idle,
-                format!("TinyASR Desktop — Нажмите {hotkey_label}"),
-            ),
-            IconState::Listening => (
-                self.icon_listening,
-                "TinyASR Desktop — Идёт запись...".to_string(),
-            ),
-            IconState::Paused => (
-                self.icon_paused,
-                "TinyASR Desktop — Перехват на паузе".to_string(),
-            ),
+            IconState::Idle => (self.icon_idle, format!("Диктор — Нажмите {hotkey_label}")),
+            IconState::Listening => (self.icon_listening, "Диктор — Идёт запись...".to_string()),
+            IconState::Paused => (self.icon_paused, "Диктор — Перехват на паузе".to_string()),
         };
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -161,6 +160,7 @@ impl TrayController {
             }
 
             let open_w = wide_null("Настройки...");
+            let import_w = wide_null("Распознать аудиофайл…");
             let hist_w = wide_null("Последние фразы (копировать)");
             let recordings_w = wide_null("Открыть папку записей");
             let recovery_w = wide_null("Распознать последнюю незавершённую запись");
@@ -168,6 +168,7 @@ impl TrayController {
             let exit_w = wide_null("Выход");
 
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, PCWSTR(open_w.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_IMPORT_AUDIO, PCWSTR(import_w.as_ptr()));
             let _ = AppendMenuW(
                 menu,
                 MF_POPUP,
@@ -220,6 +221,7 @@ impl TrayController {
             let chosen = cmd.0 as usize;
             match chosen {
                 CMD_OPEN_SETTINGS => Some(TrayAction::OpenSettings),
+                CMD_IMPORT_AUDIO => Some(TrayAction::ImportAudio),
                 CMD_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
                 CMD_OPEN_RECORDINGS => Some(TrayAction::OpenRecordings),
                 CMD_RECOVER_RECORDING => Some(TrayAction::RecoverRecording),
