@@ -8,11 +8,6 @@ use cpal::{
     BufferSize, DeviceId, ErrorKind, FromSample, I24, SampleFormat, SizedSample, StreamConfig,
 };
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select_biased};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
-};
-use windows::core::w;
 
 use crate::audio::resample::Resampler16k;
 use crate::storage::logger::{LogLevel, log_event};
@@ -20,21 +15,39 @@ use crate::storage::recordings::{Recording, RecordingWriter};
 
 const PACKETS: usize = 512;
 
-struct CapturePriority(Option<HANDLE>);
-
-thread_local! {
-    static CAPTURE_PRIORITY: CapturePriority = {
-        let mut task = 0;
-        CapturePriority(unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) }.ok())
+#[cfg(target_os = "windows")]
+mod platform_priority {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
     };
-}
+    use windows::core::w;
 
-impl Drop for CapturePriority {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0 {
-            let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+    struct CapturePriority(Option<HANDLE>);
+
+    thread_local! {
+        static CAPTURE_PRIORITY: CapturePriority = {
+            let mut task = 0;
+            CapturePriority(unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) }.ok())
+        };
+    }
+
+    impl Drop for CapturePriority {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0 {
+                let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+            }
         }
     }
+
+    pub fn touch_callback_thread() {
+        CAPTURE_PRIORITY.with(|_| {});
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod platform_priority {
+    pub fn touch_callback_thread() {}
 }
 
 #[derive(Clone, Debug)]
@@ -350,7 +363,7 @@ where
     let stream = device.build_input_stream(
         config,
         move |data: &[T], _| {
-            CAPTURE_PRIORITY.with(|_| {});
+            platform_priority::touch_callback_thread();
             queue_samples(
                 data,
                 frames,

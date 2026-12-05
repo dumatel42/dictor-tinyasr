@@ -1,31 +1,22 @@
 use std::fs;
-use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, IsDialogMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW,
-};
-use windows::core::{PCWSTR, w};
+#[cfg(target_os = "macos")]
+use crossbeam_channel::unbounded;
+use crossbeam_channel::{Receiver, Sender};
 
-use crate::app::single_instance::CONTROLLER_WINDOW_CLASS;
+use crate::app::single_instance::SingleInstanceGuard;
 use crate::asr::engine::AsrEngine;
 use crate::asr::worker::{AsrCommand, AsrUiEvent, AsrWorkerHandle};
 use crate::audio::capture::{AudioCaptureHandle, CaptureOutcome};
 use crate::audio::chime;
-use crate::clipboard::paste::{PasteOutcome, paste_text_and_restore};
+use crate::clipboard::paste::{PasteOutcome, WindowTarget, current_target, paste_text_and_restore};
+use crate::hotkey::PlatformKeyboardHook;
 use crate::hotkey::state::HotkeyCommand;
-use crate::hotkey::win32_hook::Win32KeyboardHook;
 use crate::storage::autostart::sync_autostart;
 use crate::storage::config::UserConfig;
 use crate::storage::draft::DraftSession;
@@ -34,31 +25,26 @@ use crate::storage::logger::{LogLevel, log_event};
 use crate::storage::paths;
 use crate::storage::recordings::{self, Recording};
 use crate::ui::icon::IconState;
-use crate::ui::import::{ImportAction, ImportWindow};
-use crate::ui::overlay::{OverlayModel, OverlayPhase, OverlayWindow};
-use crate::ui::settings::{HOTKEY_CAPTURE_RX, SettingsAction, SettingsWindow};
-use crate::ui::tray::{TrayAction, TrayController};
 use crate::ui::{
-    WM_APP_COORDINATOR_WAKE, WM_APP_SHOW_SETTINGS, WM_APP_SHOW_SETTINGS_POSTED,
-    WM_APP_TRAY_CALLBACK, WM_APP_TRAY_POSTED,
+    HOTKEY_CAPTURE_RX, ImportAction, ImportWindow, OverlayModel, OverlayPhase, OverlayWindow,
+    SettingsAction, SettingsWindow, TrayAction, TrayController,
 };
 
-const TIMER_UI_TICK_ID: usize = 1;
 const HANDS_FREE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
+#[cfg(target_os = "windows")]
 #[derive(Clone, Copy)]
-struct WakeHwnd(isize);
+struct WakeHandle(isize);
 
-impl WakeHwnd {
-    fn from_hwnd(hwnd: HWND) -> Self {
-        Self(hwnd.0 as isize)
-    }
-
+#[cfg(target_os = "windows")]
+impl WakeHandle {
     fn post(self) {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(self.0 as *mut _)),
-                WM_APP_COORDINATOR_WAKE,
+                crate::ui::WM_APP_COORDINATOR_WAKE,
                 WPARAM(0),
                 LPARAM(0),
             );
@@ -66,11 +52,14 @@ impl WakeHwnd {
     }
 }
 
+#[cfg(target_os = "macos")]
+use crate::ui::macos::WakeHandle;
+
 fn spawn_wake_bridge<T: Send + 'static>(
     name: &str,
     rx: Receiver<T>,
     ev_tx: Sender<InternalEvent>,
-    wake: WakeHwnd,
+    wake: WakeHandle,
     map: impl Fn(T) -> InternalEvent + Send + 'static,
 ) -> Result<(), String> {
     thread::Builder::new()
@@ -90,6 +79,8 @@ enum InternalEvent {
     Asr(AsrUiEvent),
     Settings(SettingsAction),
     Import(ImportAction),
+    #[cfg(target_os = "macos")]
+    Tray(TrayAction),
     PasteFinished {
         session_id: u64,
         outcome: PasteOutcome,
@@ -102,78 +93,43 @@ enum DictationState {
     Capturing,
     Stopping {
         cancelled: bool,
-        paste_target: Option<HWND>,
+        paste_target: Option<WindowTarget>,
     },
     Recognizing {
-        paste_target: Option<HWND>,
+        paste_target: Option<WindowTarget>,
     },
     Pasting,
 }
 
-fn wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-pub fn run_application(engine: AsrEngine) -> Result<(), String> {
-    unsafe {
-        let hinst: HMODULE =
-            GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
-        let class_w = wide_null(CONTROLLER_WINDOW_CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(controller_wnd_proc),
-            hInstance: hinst.into(),
-            lpszClassName: PCWSTR(class_w.as_ptr()),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-
-        // Обычное невидимое окно (НЕ HWND_MESSAGE!), чтобы FindWindowW от второго экземпляра
-        // и Shell_NotifyIconW стабильно находили его.
-        let hwnd = CreateWindowExW(
-            Default::default(),
-            PCWSTR(class_w.as_ptr()),
-            w!("Dictor Controller"),
-            Default::default(),
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .map_err(|e| format!("CreateWindowExW controller failed: {e}"))?;
-
-        let _ = SetTimer(Some(hwnd), TIMER_UI_TICK_ID, 33, None);
-
-        let mut app = AppCoordinator::new(hwnd, engine)?;
-        app.on_startup();
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if app.handle_window_message(&msg) {
-                continue;
-            }
-            // Позволяем стандартную Tab-навигацию внутри окна настроек
-            if IsDialogMessageW(app.settings.hwnd(), &msg).as_bool()
-                || IsDialogMessageW(app.import.hwnd(), &msg).as_bool()
-            {
-                continue;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        drop(app);
-        let _ = DestroyWindow(hwnd);
+pub fn run_application(
+    engine: AsrEngine,
+    instance_guard: &SingleInstanceGuard,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = instance_guard;
+        win32_runner::run(engine)
     }
-    Ok(())
+
+    #[cfg(target_os = "macos")]
+    {
+        crate::ui::macos::run_macos_application(engine, instance_guard)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (engine, instance_guard);
+        Err("Платформа не поддерживается".into())
+    }
 }
 
-struct AppCoordinator {
-    hwnd: HWND,
+pub(crate) struct AppCoordinator {
+    #[cfg(target_os = "windows")]
+    hwnd: windows::Win32::Foundation::HWND,
+    #[cfg(target_os = "macos")]
+    mtm: objc2::MainThreadMarker,
+    wake: WakeHandle,
+
     config: UserConfig,
     history: HistoryStore,
     paused: bool,
@@ -183,7 +139,7 @@ struct AppCoordinator {
     settings: SettingsWindow,
     import: ImportWindow,
     import_cancel: Option<Arc<AtomicBool>>,
-    _hook: Win32KeyboardHook,
+    _hook: PlatformKeyboardHook,
 
     asr: AsrWorkerHandle,
     active_audio: Option<AudioCaptureHandle>,
@@ -197,7 +153,7 @@ struct AppCoordinator {
     active_cancel_flag: Option<Arc<AtomicBool>>,
     active_recording: Option<Arc<Recording>>,
     capture_started_at: Option<Instant>,
-    capture_target: Option<HWND>,
+    capture_target: Option<WindowTarget>,
     draft_path: Option<PathBuf>,
     recovered_draft: bool,
     state: DictationState,
@@ -208,7 +164,7 @@ struct AppCoordinator {
 }
 
 impl AppCoordinator {
-    fn new(hwnd: HWND, engine: AsrEngine) -> Result<Self, String> {
+    fn init_storage() -> (UserConfig, HistoryStore, Option<PathBuf>, bool) {
         let config = UserConfig::load_default_location();
         let mut history = if config.persist_history {
             HistoryStore::load_default_location()
@@ -244,21 +200,22 @@ impl AppCoordinator {
         } else {
             None
         };
+        (config, history, draft_path, recovered_draft)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new_macos(
+        engine: AsrEngine,
+        mtm: objc2::MainThreadMarker,
+    ) -> Result<Self, String> {
+        let (config, history, draft_path, recovered_draft) = Self::init_storage();
         let (event_tx, event_rx) = unbounded::<InternalEvent>();
+        let wake = WakeHandle;
 
-        let wake = WakeHwnd::from_hwnd(hwnd);
-
-        // Канал команд от Win32KeyboardHook -> wake controller
         let (hk_tx, hk_rx) = unbounded::<HotkeyCommand>();
-        spawn_wake_bridge(
-            "hk-bridge",
-            hk_rx,
-            event_tx.clone(),
-            wake,
-            InternalEvent::Hotkey,
-        )?;
+        spawn_wake_bridge("hk-bridge", hk_rx, event_tx.clone(), wake, InternalEvent::Hotkey)?;
 
-        let hook = Win32KeyboardHook::install(
+        let hook = PlatformKeyboardHook::install(
             config.hotkey.clone(),
             config.trigger_mode,
             config.hold_threshold_ms,
@@ -283,11 +240,15 @@ impl AppCoordinator {
             InternalEvent::Settings,
         )?;
 
-        let mut tray = TrayController::install(hwnd)?;
-        tray.set_state(IconState::Idle, &config.hotkey.display_label());
+        let (tray_tx, tray_rx) = unbounded::<TrayAction>();
+        spawn_wake_bridge("tray-bridge", tray_rx, event_tx.clone(), wake, InternalEvent::Tray)?;
 
-        let overlay = OverlayWindow::create()?;
-        let settings = SettingsWindow::create(config.clone(), set_tx)?;
+        let mut tray = TrayController::install(tray_tx, wake, mtm)?;
+        tray.set_state(IconState::Idle, &config.hotkey.display_label());
+        tray.set_history(&history.items);
+
+        let overlay = OverlayWindow::create(mtm)?;
+        let settings = SettingsWindow::create(config.clone(), set_tx, wake, mtm)?;
         let (import_tx, import_rx) = unbounded();
         spawn_wake_bridge(
             "import-bridge",
@@ -296,10 +257,11 @@ impl AppCoordinator {
             wake,
             InternalEvent::Import,
         )?;
-        let import = ImportWindow::create(import_tx)?;
+        let import = ImportWindow::create(import_tx, wake, mtm)?;
 
         Ok(Self {
-            hwnd,
+            mtm,
+            wake,
             overlay_model: OverlayModel {
                 show_live_text: config.show_live_text,
                 ..Default::default()
@@ -333,73 +295,64 @@ impl AppCoordinator {
         })
     }
 
-    fn on_startup(&mut self) {
+    pub(crate) fn on_startup(&mut self) {
         if self.recovered_draft {
             self.show_status(OverlayPhase::Notice(
-                "Черновик восстановлен в истории трея.".into(),
+                "Черновик восстановлен в истории меню.".into(),
             ));
         }
-        if !self.config.first_run_completed {
+        #[cfg(target_os = "macos")]
+        let needs_ax = !crate::hotkey::macos_tap::is_accessibility_trusted();
+        #[cfg(not(target_os = "macos"))]
+        let needs_ax = false;
+
+        if !self.config.first_run_completed || needs_ax {
             self.settings.show(&self.config);
         }
     }
 
-    fn handle_window_message(&mut self, msg: &MSG) -> bool {
-        if msg.hwnd != self.hwnd {
-            return false;
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_macos_dock(&self) {
+        let any_open = self.settings.is_visible() || self.import.is_visible();
+        crate::ui::macos::sync_dock_visibility(any_open, self.mtm);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn show_settings_from_ipc(&mut self) {
+        self.settings.show(&self.config);
+        self.sync_macos_dock();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn drain_and_sync(&mut self) {
+        self.drain_events();
+        self.sync_macos_dock();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn on_tick_macos(&mut self, check_ax: bool) {
+        self.on_ui_tick();
+        if check_ax && self.settings.is_visible() {
+            self.settings.refresh_accessibility_status();
         }
-        match msg.message {
-            WM_APP_COORDINATOR_WAKE => {
-                self.drain_events();
-                true
+        self.sync_macos_dock();
+    }
+
+    fn on_ui_tick(&mut self) {
+        self.drain_events();
+        self.drain_audio();
+        if let Ok(mut rx_guard) = HOTKEY_CAPTURE_RX.try_lock()
+            && rx_guard.is_some()
+        {
+            self.settings.poll_hotkey_capture(&mut rx_guard);
+        }
+        if self.state == DictationState::Capturing {
+            self.overlay.update(self.overlay_model.clone());
+        } else if self.error_hide_ticks > 0 {
+            self.error_hide_ticks -= 1;
+            if self.error_hide_ticks == 0 && self.state == DictationState::Idle {
+                self.overlay.hide();
             }
-            WM_APP_SHOW_SETTINGS | WM_APP_SHOW_SETTINGS_POSTED => {
-                self.settings.show(&self.config);
-                true
-            }
-            WM_APP_TRAY_CALLBACK | WM_APP_TRAY_POSTED => {
-                let mouse_msg = msg.lParam.0 as u32;
-                if mouse_msg == WM_LBUTTONUP {
-                    self.settings.show(&self.config);
-                } else if mouse_msg == WM_RBUTTONUP
-                    && let Some(act) = self
-                        .tray
-                        .show_context_menu(self.paused, &self.history.items)
-                {
-                    match act {
-                        TrayAction::OpenSettings => self.settings.show(&self.config),
-                        TrayAction::ImportAudio => self.import.show(self.config.language_mode),
-                        TrayAction::TogglePause => self.toggle_pause(),
-                        TrayAction::CopyHistory(_) => {}
-                        TrayAction::OpenRecordings => self.open_recordings(),
-                        TrayAction::RecoverRecording => self.recover_recording(),
-                        TrayAction::Exit => unsafe { PostQuitMessage(0) },
-                    }
-                }
-                true
-            }
-            WM_TIMER => {
-                let id = msg.wParam.0;
-                if id == TIMER_UI_TICK_ID {
-                    self.drain_events();
-                    self.drain_audio();
-                    if let Ok(mut rx_guard) = HOTKEY_CAPTURE_RX.try_lock()
-                        && rx_guard.is_some()
-                    {
-                        self.settings.poll_hotkey_capture(&mut rx_guard);
-                    }
-                    if self.state == DictationState::Capturing {
-                        self.overlay.update(self.overlay_model.clone());
-                    } else if self.error_hide_ticks > 0 {
-                        self.error_hide_ticks -= 1;
-                        if self.error_hide_ticks == 0 && self.state == DictationState::Idle {
-                            self.overlay.hide();
-                        }
-                    }
-                }
-                true
-            }
-            _ => false,
         }
     }
 
@@ -410,12 +363,35 @@ impl AppCoordinator {
                 InternalEvent::Asr(asrev) => self.on_asr_event(asrev),
                 InternalEvent::Settings(sact) => self.on_settings_action(sact),
                 InternalEvent::Import(action) => self.on_import_action(action),
+                #[cfg(target_os = "macos")]
+                InternalEvent::Tray(act) => self.on_tray_action(act),
                 InternalEvent::PasteFinished {
                     session_id,
                     outcome,
                 } => self.on_paste_finished(session_id, outcome),
             }
         }
+    }
+
+    fn on_tray_action(&mut self, act: TrayAction) {
+        match act {
+            TrayAction::OpenSettings => self.settings.show(&self.config),
+            TrayAction::ImportAudio => self.import.show(self.config.language_mode),
+            TrayAction::TogglePause => self.toggle_pause(),
+            TrayAction::CopyHistory(_) => {}
+            TrayAction::OpenRecordings => self.open_recordings(),
+            TrayAction::RecoverRecording => self.recover_recording(),
+            TrayAction::Exit => self.request_exit(),
+        }
+    }
+
+    fn request_exit(&self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+        }
+        #[cfg(target_os = "macos")]
+        crate::ui::macos::request_quit();
     }
 
     fn drain_audio(&mut self) {
@@ -436,7 +412,7 @@ impl AppCoordinator {
             && self
                 .capture_started_at
                 .is_some_and(|start| start.elapsed() >= HANDS_FREE_LIMIT)
-            && Win32KeyboardHook::is_hands_free()
+            && PlatformKeyboardHook::is_hands_free()
         {
             log_event(
                 LogLevel::Info,
@@ -470,9 +446,14 @@ impl AppCoordinator {
             .set_state(icon, &self.config.hotkey.display_label());
     }
 
+    fn sync_tray_history(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.tray.set_history(&self.history.items);
+    }
+
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
-        Win32KeyboardHook::set_paused(self.paused || self.import_cancel.is_some());
+        PlatformKeyboardHook::set_paused(self.paused || self.import_cancel.is_some());
         if self.paused && self.state == DictationState::Capturing {
             self.cancel_dictation();
         }
@@ -490,9 +471,9 @@ impl AppCoordinator {
                 self.start_dictation();
             }
             HotkeyCommand::StopAndFinalize if self.state == DictationState::Capturing => {
-                let target = unsafe { GetForegroundWindow() };
+                let target = current_target();
                 let was_listening = self.overlay_model.phase == OverlayPhase::Listening;
-                self.stop_capture((!target.is_invalid()).then_some(target), false);
+                self.stop_capture(target, false);
                 chime::play_stop(self.config.sound_cues && was_listening);
             }
             HotkeyCommand::CancelRecording => self.cancel_dictation(),
@@ -531,15 +512,14 @@ impl AppCoordinator {
         let (recording, audio) = match result {
             Ok(session) => session,
             Err(error) => {
-                Win32KeyboardHook::abort_recording();
+                PlatformKeyboardHook::abort_recording();
                 self.show_status(OverlayPhase::Error(error));
                 return;
             }
         };
         self.active_audio = Some(audio);
         self.capture_started_at = None;
-        let target = unsafe { GetForegroundWindow() };
-        self.capture_target = (!target.is_invalid()).then_some(target);
+        self.capture_target = current_target();
         self.begin_asr(recording);
         self.state = DictationState::Capturing;
         self.set_tray_state();
@@ -552,12 +532,12 @@ impl AppCoordinator {
         self.overlay.update(self.overlay_model.clone());
     }
 
-    fn stop_capture(&mut self, paste_target: Option<HWND>, cancelled: bool) {
+    fn stop_capture(&mut self, paste_target: Option<WindowTarget>, cancelled: bool) {
         self.state = DictationState::Stopping {
             cancelled,
             paste_target,
         };
-        Win32KeyboardHook::hold_finalization();
+        PlatformKeyboardHook::hold_finalization();
         if let Some(capture) = self.active_audio.as_mut() {
             capture.request_stop();
         }
@@ -624,14 +604,14 @@ impl AppCoordinator {
         self.begin_finalization(paste_target);
     }
 
-    fn original_target(&self) -> Option<HWND> {
+    fn original_target(&self) -> Option<WindowTarget> {
         self.capture_target
-            .filter(|&target| unsafe { GetForegroundWindow() } == target)
+            .filter(|&target| current_target() == Some(target))
     }
 
-    fn begin_finalization(&mut self, paste_target: Option<HWND>) {
+    fn begin_finalization(&mut self, paste_target: Option<WindowTarget>) {
         self.state = DictationState::Recognizing { paste_target };
-        Win32KeyboardHook::hold_finalization();
+        PlatformKeyboardHook::hold_finalization();
         self.set_tray_state();
         self.overlay_model.phase = OverlayPhase::Finalizing;
         self.overlay_model.level_rms = 0.0;
@@ -668,25 +648,41 @@ impl AppCoordinator {
         });
         match path {
             Ok(folder) => {
-                let wide: Vec<u16> = folder
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let result = unsafe {
-                    ShellExecuteW(
-                        Some(self.hwnd),
-                        w!("open"),
-                        PCWSTR(wide.as_ptr()),
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        SW_SHOWNORMAL,
-                    )
-                };
-                if result.0 as isize <= 32 {
-                    self.show_status(OverlayPhase::Error(
-                        "Не удалось открыть папку записей".into(),
-                    ));
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    use windows::Win32::UI::Shell::ShellExecuteW;
+                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                    use windows::core::{PCWSTR, w};
+
+                    let wide: Vec<u16> = folder
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let result = unsafe {
+                        ShellExecuteW(
+                            Some(self.hwnd),
+                            w!("open"),
+                            PCWSTR(wide.as_ptr()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOWNORMAL,
+                        )
+                    };
+                    if result.0 as isize <= 32 {
+                        self.show_status(OverlayPhase::Error(
+                            "Не удалось открыть папку записей".into(),
+                        ));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if std::process::Command::new("open").arg(&folder).spawn().is_err() {
+                        self.show_status(OverlayPhase::Error(
+                            "Не удалось открыть папку записей".into(),
+                        ));
+                    }
                 }
             }
             Err(error) => self.show_status(OverlayPhase::Error(error.to_string())),
@@ -698,7 +694,7 @@ impl AppCoordinator {
             AsrUiEvent::FileProgress(percent) => self.import.progress(percent),
             AsrUiEvent::FileFinished(result) => {
                 self.import_cancel = None;
-                Win32KeyboardHook::set_paused(self.paused);
+                PlatformKeyboardHook::set_paused(self.paused);
                 self.import.finish(result);
             }
             AsrUiEvent::Partial { session_id, text } => {
@@ -746,6 +742,7 @@ impl AppCoordinator {
                     return;
                 }
                 self.history.push_phrase(&text, language);
+                self.sync_tray_history();
                 let history_saved =
                     !self.config.persist_history || self.history.save_default_location().is_ok();
                 if transcript_saved
@@ -762,12 +759,11 @@ impl AppCoordinator {
                 self.overlay.hide();
                 self.state = DictationState::Pasting;
                 let tx = self.event_tx.clone();
-                let wake = WakeHwnd::from_hwnd(self.hwnd);
-                let target = target.0 as isize;
+                let wake = self.wake;
                 match thread::Builder::new()
                     .name("clipboard-paste".into())
                     .spawn(move || {
-                        let outcome = paste_text_and_restore(&text, HWND(target as *mut _));
+                        let outcome = paste_text_and_restore(&text, target);
                         let _ = tx.send(InternalEvent::PasteFinished {
                             session_id,
                             outcome,
@@ -819,7 +815,7 @@ impl AppCoordinator {
         self.capture_target = None;
         self.state = DictationState::Idle;
         self.set_tray_state();
-        Win32KeyboardHook::mark_finalization_done();
+        PlatformKeyboardHook::mark_finalization_done();
         self.overlay.hide();
         if let Some(status) = self.session_status.take() {
             self.show_status(status);
@@ -862,7 +858,7 @@ impl AppCoordinator {
                 self.config = new_cfg.sanitized();
                 let _ = self.config.save_default_location();
 
-                Win32KeyboardHook::update_config(
+                PlatformKeyboardHook::update_config(
                     self.config.hotkey.clone(),
                     self.config.trigger_mode,
                     self.config.hold_threshold_ms,
@@ -901,9 +897,7 @@ impl AppCoordinator {
                     self.config.first_run_completed = true;
                     let _ = self.config.save_default_location();
                 }
-                unsafe {
-                    PostQuitMessage(0);
-                }
+                self.request_exit();
             }
         }
     }
@@ -932,6 +926,8 @@ impl AppCoordinator {
                 Ok(false) => {}
                 Err(error) => self.import.report(&error),
             },
+            #[cfg(target_os = "macos")]
+            ImportAction::VisibilityChanged => self.sync_macos_dock(),
         }
     }
 
@@ -948,8 +944,8 @@ impl AppCoordinator {
         }
 
         self.stop_mic_test();
-        Win32KeyboardHook::set_paused(true);
-        Win32KeyboardHook::abort_recording();
+        PlatformKeyboardHook::set_paused(true);
+        PlatformKeyboardHook::abort_recording();
         let cancel = Arc::new(AtomicBool::new(false));
         self.import_cancel = Some(cancel.clone());
         self.import.progress(0);
@@ -1002,27 +998,232 @@ impl Drop for AppCoordinator {
     }
 }
 
-unsafe extern "system" fn controller_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_APP_TRAY_CALLBACK => {
-                let _ = PostMessageW(Some(hwnd), WM_APP_TRAY_POSTED, wparam, lparam);
-                LRESULT(0)
+#[cfg(target_os = "windows")]
+mod win32_runner {
+    use crossbeam_channel::unbounded;
+    use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        IsDialogMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+        TranslateMessage, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    };
+    use windows::core::{PCWSTR, w};
+
+    use super::{AppCoordinator, DictationState, InternalEvent, WakeHandle, spawn_wake_bridge};
+    use crate::app::single_instance::CONTROLLER_WINDOW_CLASS;
+    use crate::asr::engine::AsrEngine;
+    use crate::asr::worker::AsrWorkerHandle;
+    use crate::hotkey::PlatformKeyboardHook;
+    use crate::hotkey::state::HotkeyCommand;
+    use crate::ui::icon::IconState;
+    use crate::ui::{
+        ImportWindow, OverlayModel, OverlayWindow, SettingsAction, SettingsWindow, TrayController,
+        WM_APP_COORDINATOR_WAKE, WM_APP_SHOW_SETTINGS, WM_APP_SHOW_SETTINGS_POSTED,
+        WM_APP_TRAY_CALLBACK, WM_APP_TRAY_POSTED,
+    };
+
+    const TIMER_UI_TICK_ID: usize = 1;
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn run(engine: AsrEngine) -> Result<(), String> {
+        unsafe {
+            let hinst: HMODULE =
+                GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+            let class_w = wide_null(CONTROLLER_WINDOW_CLASS);
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(controller_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(class_w.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(class_w.as_ptr()),
+                w!("Dictor Controller"),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW controller failed: {e}"))?;
+
+            let _ = SetTimer(Some(hwnd), TIMER_UI_TICK_ID, 33, None);
+
+            let mut app = new_windows_coordinator(hwnd, engine)?;
+            app.on_startup();
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if handle_win32_message(&mut app, &msg) {
+                    continue;
+                }
+                if IsDialogMessageW(app.settings.hwnd(), &msg).as_bool()
+                    || IsDialogMessageW(app.import.hwnd(), &msg).as_bool()
+                {
+                    continue;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            WM_APP_SHOW_SETTINGS => {
-                let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_SETTINGS_POSTED, wparam, lparam);
-                LRESULT(0)
+
+            drop(app);
+            let _ = DestroyWindow(hwnd);
+        }
+        Ok(())
+    }
+
+    fn new_windows_coordinator(hwnd: HWND, engine: AsrEngine) -> Result<AppCoordinator, String> {
+        let (config, history, draft_path, recovered_draft) = AppCoordinator::init_storage();
+        let (event_tx, event_rx) = unbounded::<InternalEvent>();
+        let wake = WakeHandle(hwnd.0 as isize);
+
+        let (hk_tx, hk_rx) = unbounded::<HotkeyCommand>();
+        spawn_wake_bridge("hk-bridge", hk_rx, event_tx.clone(), wake, InternalEvent::Hotkey)?;
+
+        let hook = PlatformKeyboardHook::install(
+            config.hotkey.clone(),
+            config.trigger_mode,
+            config.hold_threshold_ms,
+            hk_tx,
+        )?;
+
+        let ev_tx_asr = event_tx.clone();
+        let asr = AsrWorkerHandle::spawn(
+            engine,
+            Box::new(move |ev| {
+                let _ = ev_tx_asr.send(InternalEvent::Asr(ev));
+                wake.post();
+            }),
+        );
+
+        let (set_tx, set_rx) = unbounded::<SettingsAction>();
+        spawn_wake_bridge(
+            "settings-bridge",
+            set_rx,
+            event_tx.clone(),
+            wake,
+            InternalEvent::Settings,
+        )?;
+
+        let mut tray = TrayController::install(hwnd)?;
+        tray.set_state(IconState::Idle, &config.hotkey.display_label());
+
+        let overlay = OverlayWindow::create()?;
+        let settings = SettingsWindow::create(config.clone(), set_tx)?;
+        let (import_tx, import_rx) = unbounded();
+        spawn_wake_bridge(
+            "import-bridge",
+            import_rx,
+            event_tx.clone(),
+            wake,
+            InternalEvent::Import,
+        )?;
+        let import = ImportWindow::create(import_tx)?;
+
+        Ok(AppCoordinator {
+            hwnd,
+            wake,
+            overlay_model: OverlayModel {
+                show_live_text: config.show_live_text,
+                ..Default::default()
+            },
+            config,
+            history,
+            paused: false,
+            tray,
+            overlay,
+            settings,
+            import,
+            import_cancel: None,
+            _hook: hook,
+            asr,
+            active_audio: None,
+            mic_test_audio: None,
+            paste_worker: None,
+            event_tx,
+            event_rx,
+            active_session_id: 0,
+            active_cancel_flag: None,
+            active_recording: None,
+            capture_started_at: None,
+            capture_target: None,
+            draft_path,
+            recovered_draft,
+            state: DictationState::Idle,
+            asr_failed: false,
+            session_status: None,
+            error_hide_ticks: 0,
+        })
+    }
+
+    fn handle_win32_message(app: &mut AppCoordinator, msg: &MSG) -> bool {
+        if msg.hwnd != app.hwnd {
+            return false;
+        }
+        match msg.message {
+            WM_APP_COORDINATOR_WAKE => {
+                app.drain_events();
+                true
             }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
+            WM_APP_SHOW_SETTINGS | WM_APP_SHOW_SETTINGS_POSTED => {
+                app.settings.show(&app.config);
+                true
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            WM_APP_TRAY_CALLBACK | WM_APP_TRAY_POSTED => {
+                let mouse_msg = msg.lParam.0 as u32;
+                if mouse_msg == WM_LBUTTONUP {
+                    app.settings.show(&app.config);
+                } else if mouse_msg == WM_RBUTTONUP
+                    && let Some(act) = app
+                        .tray
+                        .show_context_menu(app.paused, &app.history.items)
+                {
+                    app.on_tray_action(act);
+                }
+                true
+            }
+            WM_TIMER if msg.wParam.0 == TIMER_UI_TICK_ID => {
+                app.on_ui_tick();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    unsafe extern "system" fn controller_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_APP_TRAY_CALLBACK => {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_TRAY_POSTED, wparam, lparam);
+                    LRESULT(0)
+                }
+                WM_APP_SHOW_SETTINGS => {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_SETTINGS_POSTED, wparam, lparam);
+                    LRESULT(0)
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
         }
     }
 }

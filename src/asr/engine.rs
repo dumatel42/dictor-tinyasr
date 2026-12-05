@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::thread;
 
 use tinyasr::{Files, Models};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
 
 use crate::asr::assets::decompress_embedded_models;
 
@@ -27,18 +26,23 @@ impl AsrCpuProfile {
     }
 
     pub fn detect() -> Self {
+        #[allow(unused_mut)]
         let mut cores = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let mut process_mask = 0;
-        let mut system_mask = 0;
-        if unsafe {
-            GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask)
-        }
-        .is_ok()
-            && process_mask != 0
+        #[cfg(target_os = "windows")]
         {
-            cores = cores.min(process_mask.count_ones() as usize);
+            use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+            let mut process_mask = 0;
+            let mut system_mask = 0;
+            if unsafe {
+                GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask)
+            }
+            .is_ok()
+                && process_mask != 0
+            {
+                cores = cores.min(process_mask.count_ones() as usize);
+            }
         }
         Self::for_logical_cores(cores)
     }

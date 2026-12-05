@@ -350,7 +350,7 @@ impl HotkeyStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hotkey::binding::{ModifierKey, VK_LCONTROL, VK_RCONTROL, VK_SPACE};
+    use crate::hotkey::binding::{ModifierKey, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU, VK_SPACE};
 
     fn key(vk: u32, is_down: bool, now_ms: u64) -> KeyInputEvent {
         KeyInputEvent {
@@ -361,9 +361,16 @@ mod tests {
         }
     }
 
+    fn ctrl_win_binding() -> HotkeyBinding {
+        HotkeyBinding {
+            modifiers: vec![ModifierKey::LCtrl, ModifierKey::LWin],
+            key: None,
+        }
+    }
+
     #[test]
     fn hybrid_hold_becomes_push_to_talk_and_suppresses_start_menu() {
-        let mut sm = HotkeyStateMachine::new(HotkeyBinding::default(), TriggerMode::Hybrid, 300);
+        let mut sm = HotkeyStateMachine::new(ctrl_win_binding(), TriggerMode::Hybrid, 300);
 
         let o1 = sm.handle(key(VK_LCONTROL, true, 100));
         assert!(!o1.suppress_key);
@@ -388,7 +395,7 @@ mod tests {
 
     #[test]
     fn hybrid_short_tap_enters_hands_free_and_stops_on_second_tap() {
-        let mut sm = HotkeyStateMachine::new(HotkeyBinding::default(), TriggerMode::Hybrid, 300);
+        let mut sm = HotkeyStateMachine::new(ctrl_win_binding(), TriggerMode::Hybrid, 300);
 
         sm.handle(key(VK_LCONTROL, true, 100));
         let start = sm.handle(key(VK_LWIN, true, 110));
@@ -417,7 +424,7 @@ mod tests {
 
     #[test]
     fn win_first_masks_start_menu_and_single_win_passes_through() {
-        let mut sm = HotkeyStateMachine::new(HotkeyBinding::default(), TriggerMode::Hybrid, 300);
+        let mut sm = HotkeyStateMachine::new(ctrl_win_binding(), TriggerMode::Hybrid, 300);
 
         // Одиночный Win должен свободно проходить к Windows
         let solo_down = sm.handle(key(VK_LWIN, true, 10));
@@ -436,7 +443,7 @@ mod tests {
 
     #[test]
     fn default_hotkey_only_uses_left_modifiers() {
-        let mut sm = HotkeyStateMachine::new(HotkeyBinding::default(), TriggerMode::Hybrid, 300);
+        let mut sm = HotkeyStateMachine::new(ctrl_win_binding(), TriggerMode::Hybrid, 300);
         sm.handle(key(VK_RCONTROL, true, 10));
         assert_eq!(sm.handle(key(VK_LWIN, true, 20)), HookOutcome::pass());
         sm.handle(key(VK_LWIN, false, 30));
@@ -446,8 +453,35 @@ mod tests {
     }
 
     #[test]
+    fn macos_option_command_hybrid_and_left_only() {
+        let binding = HotkeyBinding {
+            modifiers: vec![ModifierKey::LAlt, ModifierKey::LWin],
+            key: None,
+        }
+        .normalized();
+        let mut sm = HotkeyStateMachine::new(binding, TriggerMode::Hybrid, 300);
+
+        // Правый Option не активирует левый Option + Command
+        sm.handle(key(VK_RMENU, true, 10));
+        assert_eq!(sm.handle(key(VK_LWIN, true, 20)), HookOutcome::pass());
+        sm.handle(key(VK_LWIN, false, 30));
+        sm.handle(key(VK_RMENU, false, 40));
+
+        // Левый Option + Левый Command запускают запись и завершаются по удержанию >= 300 мс
+        assert_eq!(sm.handle(key(VK_LMENU, true, 100)).command, None);
+        assert_eq!(
+            sm.handle(key(VK_LWIN, true, 120)).command,
+            Some(HotkeyCommand::StartRecording)
+        );
+        assert_eq!(
+            sm.handle(key(VK_LWIN, false, 500)).command,
+            Some(HotkeyCommand::StopAndFinalize)
+        );
+    }
+
+    #[test]
     fn esc_cancels_recording_and_suppresses_esc() {
-        let mut sm = HotkeyStateMachine::new(HotkeyBinding::default(), TriggerMode::Toggle, 300);
+        let mut sm = HotkeyStateMachine::new(ctrl_win_binding(), TriggerMode::Toggle, 300);
 
         sm.handle(key(VK_LCONTROL, true, 10));
         sm.handle(key(VK_LWIN, true, 20));

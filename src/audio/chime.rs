@@ -1,9 +1,6 @@
 use std::f32::consts::PI;
 use std::sync::OnceLock;
 
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-use windows::core::PCWSTR;
-
 static START_WAV: OnceLock<Vec<u8>> = OnceLock::new();
 static STOP_WAV: OnceLock<Vec<u8>> = OnceLock::new();
 
@@ -41,11 +38,11 @@ fn build_tone_wav(freq_start: f32, freq_end: f32, duration_ms: u32, amplitude: f
     wav
 }
 
-pub fn play_start(enabled: bool) {
-    if !enabled {
-        return;
-    }
-    let bytes = START_WAV.get_or_init(|| build_tone_wav(520.0, 740.0, 48, 0.14));
+#[cfg(target_os = "windows")]
+fn play_wav_bytes(bytes: &'static [u8]) {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    use windows::core::PCWSTR;
+
     unsafe {
         let _ = PlaySoundW(
             PCWSTR(bytes.as_ptr() as *const u16),
@@ -55,16 +52,45 @@ pub fn play_start(enabled: bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn play_wav_bytes(bytes: &'static [u8]) {
+    use std::cell::RefCell;
+
+    use dispatch2::DispatchQueue;
+    use objc2::AnyThread;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSSound;
+    use objc2_foundation::NSData;
+
+    // Удерживаем последний NSSound на главном потоке, чтобы воспроизведение не оборвалось при drop.
+    thread_local! {
+        static ACTIVE_CHIME: RefCell<Option<Retained<NSSound>>> = const { RefCell::new(None) };
+    }
+
+    DispatchQueue::main().exec_async(move || {
+        let data = NSData::with_bytes(bytes);
+        if let Some(sound) = NSSound::initWithData(NSSound::alloc(), &data) {
+            let _ = sound.play();
+            ACTIVE_CHIME.with(|slot| *slot.borrow_mut() = Some(sound));
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn play_wav_bytes(_bytes: &'static [u8]) {}
+
+pub fn play_start(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let bytes = START_WAV.get_or_init(|| build_tone_wav(520.0, 740.0, 48, 0.14));
+    play_wav_bytes(bytes);
+}
+
 pub fn play_stop(enabled: bool) {
     if !enabled {
         return;
     }
     let bytes = STOP_WAV.get_or_init(|| build_tone_wav(660.0, 460.0, 52, 0.12));
-    unsafe {
-        let _ = PlaySoundW(
-            PCWSTR(bytes.as_ptr() as *const u16),
-            None,
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        );
-    }
+    play_wav_bytes(bytes);
 }

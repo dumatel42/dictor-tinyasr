@@ -154,7 +154,9 @@ fn embedded_worker_streams_and_finalizes_speech() {
     let pcm = std::fs::read(path).expect("read PCM fixture");
     assert!(!pcm.is_empty() && pcm.len().is_multiple_of(2));
     let samples: Vec<f32> = pcm
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0)
         .collect();
     let language_mode = match std::env::var("TINYASR_TEST_LANGUAGE").as_deref() {

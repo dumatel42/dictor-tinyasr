@@ -9,14 +9,41 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const APP_DIR_NAME: &str = "TinyASR Desktop";
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
-/// Возвращает каталог хранения пользовательских данных в `%APPDATA%\TinyASR Desktop\`.
-/// Никогда не использует каталог расположения `.exe`.
+/// Возвращает каталог хранения пользовательских данных.
+/// На Windows: `%APPDATA%\TinyASR Desktop\`.
+/// На macOS: `~/Library/Application Support/TinyASR Desktop/`.
+/// Никогда не использует каталог расположения исполняемого файла.
 pub fn app_data_dir() -> io::Result<PathBuf> {
-    let base = env::var_os("APPDATA")
-        .or_else(|| env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not set"))?;
-    Ok(base.join(APP_DIR_NAME))
+    #[cfg(target_os = "windows")]
+    {
+        let base = env::var_os("APPDATA")
+            .or_else(|| env::var_os("LOCALAPPDATA"))
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not set"))?;
+        Ok(base.join(APP_DIR_NAME))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+        Ok(home
+            .join("Library")
+            .join("Application Support")
+            .join(APP_DIR_NAME))
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let base = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+        Ok(base.join(APP_DIR_NAME))
+    }
 }
 
 pub fn config_file_path() -> io::Result<PathBuf> {

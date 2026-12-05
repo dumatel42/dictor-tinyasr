@@ -142,7 +142,9 @@ impl RecordingReader {
         self.file.as_mut().unwrap().read_exact(&mut bytes[..size])?;
         self.position += size as u64;
         let samples = bytes[..size]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0)
             .collect();
         Ok(Some(samples))

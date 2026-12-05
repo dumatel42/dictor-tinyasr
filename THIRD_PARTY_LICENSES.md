@@ -1,6 +1,6 @@
 # Third-Party Licenses & Dependency Inventory
 
-This document lists third-party models, vendored source code, and locked Rust crates included in or linked by **Dictor (`dictor.exe`)** alongside the project license (**[GNU GPL v3.0](LICENSE)**).
+This document lists third-party models, vendored source code, and locked Rust crates included in or linked by **Dictor (`dictor.exe` / `Dictor.app`)** alongside the project license (**[GNU GPL v3.0](LICENSE)**).
 
 ## 1. Models & Core Audio/ML Components
 
@@ -192,15 +192,25 @@ This document lists third-party models, vendored source code, and locked Rust cr
 - `same-file 1.0.6` — https://github.com/BurntSushi/same-file
 - `walkdir 2.5.1` — https://github.com/BurntSushi/walkdir
 
-### Zlib OR Apache-2.0 OR MIT (7)
+### Zlib OR Apache-2.0 OR MIT (17)
 
 - `bytemuck 1.25.2` — https://github.com/Lokathor/bytemuck
 - `dispatch2 0.3.1` — https://github.com/madsmtm/objc2
+- `objc2-app-kit 0.3.2` — https://github.com/madsmtm/objc2
 - `objc2-audio-toolbox 0.3.2` — https://github.com/madsmtm/objc2
 - `objc2-avf-audio 0.3.2` — https://github.com/madsmtm/objc2
+- `objc2-cloud-kit 0.3.2` — https://github.com/madsmtm/objc2
 - `objc2-core-audio 0.3.2` — https://github.com/madsmtm/objc2
 - `objc2-core-audio-types 0.3.2` — https://github.com/madsmtm/objc2
+- `objc2-core-data 0.3.2` — https://github.com/madsmtm/objc2
 - `objc2-core-foundation 0.3.2` — https://github.com/madsmtm/objc2
+- `objc2-core-graphics 0.3.2` — https://github.com/madsmtm/objc2
+- `objc2-core-image 0.3.2` — https://github.com/madsmtm/objc2
+- `objc2-core-text 0.3.2` — https://github.com/madsmtm/objc2
+- `objc2-core-video 0.3.2` — https://github.com/madsmtm/objc2
+- `objc2-io-surface 0.3.2` — https://github.com/madsmtm/objc2
+- `objc2-metal 0.3.2` — https://github.com/madsmtm/objc2
+- `objc2-quartz-core 0.3.2` — https://github.com/madsmtm/objc2
 
 ## 3. Silero VAD License (MIT)
 
