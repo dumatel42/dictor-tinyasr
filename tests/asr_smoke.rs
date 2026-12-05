@@ -1,5 +1,6 @@
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,26 +45,31 @@ fn embedded_en_ru_uk_model_loads_and_processes_silence_cleanly() {
     assert!(text.trim().is_empty());
 }
 
+fn write_silence_wav(path: &Path, channels: u16, sample_rate: u32, seconds: u32) {
+    let mut wav = hound::WavWriter::create(
+        path,
+        hound::WavSpec {
+            channels,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    let total_samples = sample_rate as usize * channels as usize * seconds as usize;
+    for _ in 0..total_samples {
+        wav.write_sample(0_i16).unwrap();
+    }
+    wav.finalize().unwrap();
+}
+
 #[test]
 fn import_handles_stereo_wav_cancel_and_invalid_file() {
     let dir = std::env::temp_dir().join(format!("dictor-import-test-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let valid = dir.join("тишина.wav");
     let invalid = dir.join("повреждённый.wav");
-    let mut wav = hound::WavWriter::create(
-        &valid,
-        hound::WavSpec {
-            channels: 2,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )
-    .unwrap();
-    for _ in 0..(2 * 44_100) {
-        wav.write_sample(0_i16).unwrap();
-    }
-    wav.finalize().unwrap();
+    write_silence_wav(&valid, 2, 44_100, 1);
     std::fs::write(&invalid, b"not a WAV").unwrap();
     let checksum_input = std::fs::read(&valid).unwrap();
 
@@ -222,4 +228,123 @@ fn embedded_worker_streams_and_finalizes_speech() {
     drop(worker);
     std::fs::remove_file(recording.path()).expect("clean sound fixture");
     std::fs::remove_dir(disposable).expect("clean sound fixture directory");
+}
+
+#[test]
+fn concurrent_file_import_and_dictation_do_not_block_each_other() {
+    let dir = std::env::temp_dir().join(format!("dictor-concurrent-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+
+    let long_wav = dir.join("long.wav");
+    let short_wav = dir.join("short.wav");
+    write_silence_wav(&long_wav, 1, 44_100, 45);
+    write_silence_wav(&short_wav, 1, 44_100, 1);
+
+    let engine = AsrEngine::load_embedded().expect("load model");
+    let (tx, rx) = unbounded();
+    let worker = AsrWorkerHandle::spawn(
+        engine,
+        Box::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    );
+
+    // 1. Запускаем импорт длинного файла и, не дожидаясь FileFinished, проводим сессию диктовки.
+    let cancel_first = Arc::new(AtomicBool::new(false));
+    worker.send(AsrCommand::TranscribeFile {
+        path: long_wav.clone(),
+        language: LanguageMode::Ru,
+        cancel: cancel_first,
+    });
+
+    let recording = Recording::new(&dir);
+    let mut writer = RecordingWriter::create(recording.clone()).expect("create wav spool");
+    writer.append(&vec![0.0_f32; 8_000]).expect("append PCM");
+    writer.finish().expect("finalize WAV");
+
+    worker.send(AsrCommand::StartSession {
+        session_id: 42,
+        language_mode: LanguageMode::Auto,
+        cancel_flag: Arc::new(AtomicBool::new(false)),
+        recording: recording.clone(),
+        draft_path: None,
+    });
+    worker.send(AsrCommand::FinishSession { session_id: 42 });
+
+    let mut dictation_done = false;
+    let mut file_done = false;
+    let mut dictation_finished_before_file = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(dictation_done && file_done) {
+        match rx.recv_deadline(deadline).expect("receive concurrent ASR event") {
+            AsrUiEvent::Completed { session_id: 42, .. } => {
+                dictation_done = true;
+                dictation_finished_before_file = !file_done;
+            }
+            AsrUiEvent::FileFinished(result) => {
+                assert_eq!(result.unwrap(), Some(String::new()));
+                file_done = true;
+            }
+            AsrUiEvent::FileProgress(_) | AsrUiEvent::Partial { .. } => {}
+            AsrUiEvent::Cancelled { .. } => panic!("unexpected cancellation"),
+            AsrUiEvent::Failed { error, .. } => panic!("dictation failed: {error}"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(
+        dictation_finished_before_file,
+        "expected dictation session to finish while the 15s file import was still running"
+    );
+
+    // 2. Повторный TranscribeFile поверх активного импорта отклоняется немедленно,
+    // а после отмены первого слот импорта снова становится доступным.
+    let cancel_second = Arc::new(AtomicBool::new(false));
+    worker.send(AsrCommand::TranscribeFile {
+        path: long_wav.clone(),
+        language: LanguageMode::Ru,
+        cancel: cancel_second.clone(),
+    });
+    worker.send(AsrCommand::TranscribeFile {
+        path: short_wav.clone(),
+        language: LanguageMode::Ru,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+
+    let reject_err = loop {
+        match rx.recv_deadline(Instant::now() + Duration::from_secs(10)).expect("reject second import") {
+            AsrUiEvent::FileFinished(Err(err)) => break err,
+            AsrUiEvent::FileProgress(_) => {}
+            other => panic!("expected immediate rejection before active file finished, got {other:?}"),
+        }
+    };
+    assert!(reject_err.contains("уже обрабатывается"));
+
+    cancel_second.store(true, Ordering::Release);
+    loop {
+        match rx.recv_deadline(Instant::now() + Duration::from_secs(10)).expect("first import cancel") {
+            AsrUiEvent::FileFinished(Ok(_)) => break,
+            AsrUiEvent::FileProgress(_) => {}
+            other => panic!("expected clean FileFinished after cancel, got {other:?}"),
+        }
+    }
+
+    worker.send(AsrCommand::TranscribeFile {
+        path: short_wav,
+        language: LanguageMode::Ru,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+    loop {
+        match rx.recv_deadline(Instant::now() + Duration::from_secs(15)).expect("third import after free") {
+            AsrUiEvent::FileFinished(res) => {
+                assert_eq!(res.unwrap(), Some(String::new()));
+                break;
+            }
+            AsrUiEvent::FileProgress(_) => {}
+            other => panic!("unexpected event on third import: {other:?}"),
+        }
+    }
+
+    drop(worker);
+    std::fs::remove_dir_all(dir).expect("clean concurrent test dir");
 }

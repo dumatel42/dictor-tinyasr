@@ -60,34 +60,154 @@ pub enum AsrUiEvent {
     },
 }
 
+enum DictationCommand {
+    StartSession {
+        session_id: u64,
+        language_mode: LanguageMode,
+        cancel_flag: Arc<AtomicBool>,
+        recording: Arc<Recording>,
+        draft_path: Option<PathBuf>,
+    },
+    FinishSession {
+        session_id: u64,
+    },
+    CancelSession {
+        session_id: u64,
+        draft_path: Option<PathBuf>,
+    },
+    Shutdown,
+}
+
+enum ImportCommand {
+    TranscribeFile {
+        path: PathBuf,
+        language: LanguageMode,
+        cancel: Arc<AtomicBool>,
+    },
+    Shutdown,
+}
+
 pub struct AsrWorkerHandle {
-    tx: Sender<AsrCommand>,
-    join: Option<JoinHandle<()>>,
+    dictation_tx: Sender<DictationCommand>,
+    import_tx: Sender<ImportCommand>,
+    import_busy: Arc<AtomicBool>,
+    emit: Arc<dyn Fn(AsrUiEvent) + Send + Sync>,
+    dictation_join: Option<JoinHandle<()>>,
+    import_join: Option<JoinHandle<()>>,
 }
 
 impl AsrWorkerHandle {
     pub fn spawn(engine: AsrEngine, event_callback: Box<dyn Fn(AsrUiEvent) + Send + Sync>) -> Self {
-        let (tx, rx) = unbounded::<AsrCommand>();
-        let join = thread::Builder::new()
-            .name("tinyasr-worker".to_string())
-            .spawn(move || run_worker_loop(engine, rx, event_callback))
-            .expect("spawn tinyasr worker thread");
+        let models = engine.models().clone();
+        let low_cpu = engine.cpu_profile().low_cpu;
+        let emit: Arc<dyn Fn(AsrUiEvent) + Send + Sync> = Arc::from(event_callback);
+        let import_busy = Arc::new(AtomicBool::new(false));
+
+        let (dictation_tx, dictation_rx) = unbounded::<DictationCommand>();
+        let dictation_models = models.clone();
+        let dictation_emit = emit.clone();
+        let dictation_join = thread::Builder::new()
+            .name("tinyasr-dictation".to_string())
+            .spawn(move || {
+                run_dictation_loop(dictation_models, low_cpu, dictation_rx, dictation_emit);
+            })
+            .expect("spawn tinyasr dictation worker thread");
+
+        let (import_tx, import_rx) = unbounded::<ImportCommand>();
+        let import_emit = emit.clone();
+        let import_busy_worker = import_busy.clone();
+        let import_join = thread::Builder::new()
+            .name("tinyasr-import".to_string())
+            .spawn(move || {
+                run_import_loop(models, low_cpu, import_rx, import_busy_worker, import_emit);
+            })
+            .expect("spawn tinyasr import worker thread");
 
         Self {
-            tx,
-            join: Some(join),
+            dictation_tx,
+            import_tx,
+            import_busy,
+            emit,
+            dictation_join: Some(dictation_join),
+            import_join: Some(import_join),
         }
     }
 
     pub fn send(&self, cmd: AsrCommand) {
-        let _ = self.tx.send(cmd);
+        match cmd {
+            AsrCommand::TranscribeFile {
+                path,
+                language,
+                cancel,
+            } => {
+                if self
+                    .import_busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    (self.emit)(AsrUiEvent::FileFinished(Err(
+                        "Файл уже обрабатывается. Дождитесь результата или отмените распознавание."
+                            .into(),
+                    )));
+                    return;
+                }
+                if self
+                    .import_tx
+                    .send(ImportCommand::TranscribeFile {
+                        path,
+                        language,
+                        cancel,
+                    })
+                    .is_err()
+                {
+                    self.import_busy.store(false, Ordering::Release);
+                }
+            }
+            AsrCommand::StartSession {
+                session_id,
+                language_mode,
+                cancel_flag,
+                recording,
+                draft_path,
+            } => {
+                let _ = self.dictation_tx.send(DictationCommand::StartSession {
+                    session_id,
+                    language_mode,
+                    cancel_flag,
+                    recording,
+                    draft_path,
+                });
+            }
+            AsrCommand::FinishSession { session_id } => {
+                let _ = self
+                    .dictation_tx
+                    .send(DictationCommand::FinishSession { session_id });
+            }
+            AsrCommand::CancelSession {
+                session_id,
+                draft_path,
+            } => {
+                let _ = self.dictation_tx.send(DictationCommand::CancelSession {
+                    session_id,
+                    draft_path,
+                });
+            }
+            AsrCommand::Shutdown => {
+                let _ = self.dictation_tx.send(DictationCommand::Shutdown);
+                let _ = self.import_tx.send(ImportCommand::Shutdown);
+            }
+        }
     }
 }
 
 impl Drop for AsrWorkerHandle {
     fn drop(&mut self) {
-        let _ = self.tx.send(AsrCommand::Shutdown);
-        if let Some(join) = self.join.take() {
+        let _ = self.dictation_tx.send(DictationCommand::Shutdown);
+        let _ = self.import_tx.send(ImportCommand::Shutdown);
+        if let Some(join) = self.dictation_join.take() {
+            let _ = join.join();
+        }
+        if let Some(join) = self.import_join.take() {
             let _ = join.join();
         }
     }
@@ -209,14 +329,83 @@ pub(super) fn speech_session(
     )
 }
 
-fn run_worker_loop(
-    engine: AsrEngine,
-    rx: Receiver<AsrCommand>,
-    emit: Box<dyn Fn(AsrUiEvent) + Send + Sync>,
+mod thread_priority {
+    #[cfg(target_os = "macos")]
+    pub(super) fn prefer_interactive() {
+        unsafe {
+            let _ = libc::pthread_set_qos_class_self_np(
+                libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+                0,
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn prefer_interactive() {}
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn prefer_background() {
+        unsafe {
+            let _ =
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn prefer_background() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    pub(super) fn prefer_background() {}
+}
+
+fn run_import_loop(
+    models: Arc<Models>,
+    low_cpu: bool,
+    rx: Receiver<ImportCommand>,
+    import_busy: Arc<AtomicBool>,
+    emit: Arc<dyn Fn(AsrUiEvent) + Send + Sync>,
 ) {
-    let models = engine.models().clone();
+    thread_priority::prefer_background();
+    while let Ok(command) = rx.recv() {
+        match command {
+            ImportCommand::TranscribeFile {
+                path,
+                language,
+                cancel,
+            } => {
+                let result = super::file::transcribe(
+                    &models,
+                    &path,
+                    language,
+                    low_cpu,
+                    &cancel,
+                    |progress| emit(AsrUiEvent::FileProgress(progress)),
+                );
+                // Освобождаем слот до отправки события завершения, чтобы следующий
+                // импорт по FileFinished не получил ложный отказ занятости.
+                import_busy.store(false, Ordering::Release);
+                emit(AsrUiEvent::FileFinished(result));
+            }
+            ImportCommand::Shutdown => break,
+        }
+    }
+}
+
+fn run_dictation_loop(
+    models: Arc<Models>,
+    low_cpu: bool,
+    rx: Receiver<DictationCommand>,
+    emit: Arc<dyn Fn(AsrUiEvent) + Send + Sync>,
+) {
+    thread_priority::prefer_interactive();
     let mut active: Option<ActiveSession<'_>> = None;
-    let low_cpu = engine.cpu_profile().low_cpu;
 
     loop {
         let command = if let Some(cur) = active.as_ref() {
@@ -249,7 +438,7 @@ fn run_worker_loop(
                     }),
                     Ok(_) => {}
                     Err(error) => {
-                        cur.report_read_failure(error, &emit);
+                        cur.report_read_failure(error, emit.as_ref());
                         active = None;
                     }
                 }
@@ -260,30 +449,7 @@ fn run_worker_loop(
             continue;
         };
         match cmd {
-            AsrCommand::TranscribeFile {
-                path,
-                language,
-                cancel,
-            } => {
-                if active.is_some() {
-                    emit(AsrUiEvent::FileFinished(Err(
-                        "Сначала завершите диктовку.".into()
-                    )));
-                    continue;
-                }
-                let result = super::file::transcribe(
-                    &models,
-                    &path,
-                    language,
-                    low_cpu,
-                    &cancel,
-                    |progress| {
-                        emit(AsrUiEvent::FileProgress(progress));
-                    },
-                );
-                emit(AsrUiEvent::FileFinished(result));
-            }
-            AsrCommand::StartSession {
+            DictationCommand::StartSession {
                 session_id,
                 language_mode,
                 cancel_flag,
@@ -311,7 +477,7 @@ fn run_worker_loop(
                     reader: RecordingReader::default(),
                 });
             }
-            AsrCommand::FinishSession { session_id } => {
+            DictationCommand::FinishSession { session_id } => {
                 let Some(mut cur) = active.take() else {
                     continue;
                 };
@@ -329,7 +495,7 @@ fn run_worker_loop(
                         Ok(Some(_)) => cur.checkpoint_draft(false),
                         Ok(None) => break true,
                         Err(error) => {
-                            cur.report_read_failure(error, &emit);
+                            cur.report_read_failure(error, emit.as_ref());
                             break false;
                         }
                     }
@@ -350,7 +516,7 @@ fn run_worker_loop(
                     language: lang,
                 });
             }
-            AsrCommand::CancelSession {
+            DictationCommand::CancelSession {
                 session_id,
                 draft_path,
             } => {
@@ -364,7 +530,7 @@ fn run_worker_loop(
                     let _ = DraftSession::clear(&path);
                 }
             }
-            AsrCommand::Shutdown => {
+            DictationCommand::Shutdown => {
                 break;
             }
         }

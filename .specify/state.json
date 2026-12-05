@@ -1,27 +1,13 @@
 {
   "active": true,
-  "taskScope": "Кросс-платформенный порт Диктора для macOS Apple Silicon (Dictor.app, AppKit objc2, Option+Command, гибридный Dock, NSPasteboard)",
+  "taskScope": "Разделение потоков ASR на диктовку и фоновый импорт аудиофайлов (общая Arc<Models>, пониженный приоритет файла, без блокировки ввода)",
   "phase": "COMPLETE",
-  "featureDir": "specs/003-macos-port",
+  "featureDir": "specs/004-concurrent-file-import",
   "allowedFiles": [
-    "Cargo.toml",
-    "Cargo.lock",
-    "build.rs",
-    "README.md",
-    "THIRD_PARTY_LICENSES.md",
-    "assets/macos/**",
-    "scripts/build-macos-app.sh",
-    "src/main.rs",
-    "src/app/**",
-    "src/asr/engine.rs",
-    "src/audio/**",
-    "src/clipboard/**",
-    "src/hotkey/**",
-    "src/storage/**",
-    "src/ui/**",
+    "src/asr/worker.rs",
+    "src/app/coordinator.rs",
     "tests/asr_smoke.rs",
-    "specs/003-macos-port/**",
-    ".specify/memory/constitution.md",
+    "specs/004-concurrent-file-import/**",
     ".specify/state.json"
   ],
   "verificationRequired": [
@@ -29,20 +15,19 @@
     "cargo clippy --no-deps --all-targets --locked --offline -- -D warnings",
     "cargo test --locked",
     "cargo test --release --locked",
-    "tests/asr_smoke.rs live + 10-format Russian speech fixtures",
-    "bash scripts/build-macos-app.sh -> dist/Dictor.app (and --install -> /Applications/Dictor.app)",
-    "otool -L dist/Dictor.app/Contents/MacOS/dictor (only system libs)",
-    "codesign --verify --deep --strict dist/Dictor.app"
+    "tests/asr_smoke.rs concurrent_file_import_and_dictation_do_not_block_each_other",
+    "bash scripts/build-macos-app.sh --install",
+    "codesign --verify --deep --strict /Applications/Dictor.app",
+    "otool -L /Applications/Dictor.app/Contents/MacOS/dictor"
   ],
   "verificationEvidence": {
     "windows_cross_check": "PASS (x86_64-pc-windows-msvc --all-targets --locked --offline, 0 errors, 0 warnings in tinyasr-desktop)",
-    "tinyasr_neon_tests": "PASS (14 unit + 1 doc test in 0.08s)",
     "cargo_clippy": "PASS (0 errors, 0 warnings in tinyasr-desktop)",
-    "cargo_test_debug_and_release": "PASS (33 unit tests + 2 asr_smoke tests in each profile)",
-    "asr_speech_fixtures": "PASS (live streaming 166ms final pass + 10 formats wav/mp3/opus/m4a/flac/ogg/aiff/caf/webm/mkv)",
-    "app_bundle": "PASS (dist/Dictor.app + /Applications/Dictor.app, 37M binary, codesign --verify OK, otool -L system frameworks only, Info.plist OK)",
-    "manual_ui_acceptance": "PASS (verified live on Apple Silicon MacBook Air M1)"
+    "cargo_test_debug": "PASS (33 unit + 3 asr_smoke in 36.85s)",
+    "cargo_test_release": "PASS (33 unit in 0.07s + 3 asr_smoke in 3.69s)",
+    "concurrent_smoke_test": "PASS (dictation Completed while 45s WAV import was active + immediate rejection of concurrent second TranscribeFile)",
+    "app_bundle": "PASS (/Applications/Dictor.app, 37M binary, codesign --verify OK, otool -L system frameworks only)"
   },
-  "tasksCompleted": 16,
-  "tasksTotal": 16
+  "tasksCompleted": 7,
+  "tasksTotal": 7
 }

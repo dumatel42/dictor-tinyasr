@@ -453,7 +453,7 @@ impl AppCoordinator {
 
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
-        PlatformKeyboardHook::set_paused(self.paused || self.import_cancel.is_some());
+        PlatformKeyboardHook::set_paused(self.paused);
         if self.paused && self.state == DictationState::Capturing {
             self.cancel_dictation();
         }
@@ -462,11 +462,7 @@ impl AppCoordinator {
 
     fn on_hotkey_command(&mut self, cmd: HotkeyCommand) {
         match cmd {
-            HotkeyCommand::StartRecording
-                if !self.paused
-                    && self.import_cancel.is_none()
-                    && self.state == DictationState::Idle =>
-            {
+            HotkeyCommand::StartRecording if !self.paused && self.state == DictationState::Idle => {
                 self.stop_mic_test();
                 self.start_dictation();
             }
@@ -622,7 +618,7 @@ impl AppCoordinator {
     }
 
     fn recover_recording(&mut self) {
-        if self.state != DictationState::Idle || self.import_cancel.is_some() {
+        if self.state != DictationState::Idle {
             return;
         }
         match recordings::latest_unfinished() {
@@ -694,7 +690,6 @@ impl AppCoordinator {
             AsrUiEvent::FileProgress(percent) => self.import.progress(percent),
             AsrUiEvent::FileFinished(result) => {
                 self.import_cancel = None;
-                PlatformKeyboardHook::set_paused(self.paused);
                 self.import.finish(result);
             }
             AsrUiEvent::Partial { session_id, text } => {
@@ -938,14 +933,7 @@ impl AppCoordinator {
             );
             return;
         }
-        if self.state != DictationState::Idle {
-            self.import.report("Сначала завершите диктовку.");
-            return;
-        }
 
-        self.stop_mic_test();
-        PlatformKeyboardHook::set_paused(true);
-        PlatformKeyboardHook::abort_recording();
         let cancel = Arc::new(AtomicBool::new(false));
         self.import_cancel = Some(cancel.clone());
         self.import.progress(0);
@@ -964,7 +952,7 @@ impl AppCoordinator {
 
     fn start_mic_test(&mut self) {
         drop(self.mic_test_audio.take());
-        if self.state != DictationState::Idle || self.import_cancel.is_some() {
+        if self.state != DictationState::Idle {
             self.settings.set_mic_test_stopped();
             return;
         }
