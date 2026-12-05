@@ -1,33 +1,34 @@
 {
-  "active": true,
-  "taskScope": "Разделение потоков ASR на диктовку и фоновый импорт аудиофайлов (общая Arc<Models>, пониженный приоритет файла, без блокировки ввода)",
+  "active": false,
+  "taskScope": "Безопасное обновление Dictor.app, стабильная подпись сертификатом и исправление петли/зависания Accessibility и CGEventTap",
   "phase": "COMPLETE",
-  "featureDir": "specs/004-concurrent-file-import",
+  "featureDir": "specs/005-safe-update-and-accessibility",
   "allowedFiles": [
-    "src/asr/worker.rs",
+    "src/hotkey/macos_tap.rs",
+    "src/ui/macos/settings.rs",
     "src/app/coordinator.rs",
-    "tests/asr_smoke.rs",
-    "specs/004-concurrent-file-import/**",
+    "scripts/build-macos-app.sh",
+    "specs/005-safe-update-and-accessibility/**",
     ".specify/state.json"
   ],
   "verificationRequired": [
     "cargo check --target x86_64-pc-windows-msvc --all-targets --locked --offline",
     "cargo clippy --no-deps --all-targets --locked --offline -- -D warnings",
-    "cargo test --locked",
-    "cargo test --release --locked",
-    "tests/asr_smoke.rs concurrent_file_import_and_dictation_do_not_block_each_other",
+    "cargo test --release --locked --offline",
     "bash scripts/build-macos-app.sh --install",
+    "codesign -dvvv /Applications/Dictor.app (signed by Dictor Local Signing)",
     "codesign --verify --deep --strict /Applications/Dictor.app",
     "otool -L /Applications/Dictor.app/Contents/MacOS/dictor"
   ],
   "verificationEvidence": {
-    "windows_cross_check": "PASS (x86_64-pc-windows-msvc --all-targets --locked --offline, 0 errors, 0 warnings in tinyasr-desktop)",
-    "cargo_clippy": "PASS (0 errors, 0 warnings in tinyasr-desktop)",
-    "cargo_test_debug": "PASS (33 unit + 3 asr_smoke in 36.85s)",
-    "cargo_test_release": "PASS (33 unit in 0.07s + 3 asr_smoke in 3.69s)",
-    "concurrent_smoke_test": "PASS (dictation Completed while 45s WAV import was active + immediate rejection of concurrent second TranscribeFile)",
-    "app_bundle": "PASS (/Applications/Dictor.app, 37M binary, codesign --verify OK, otool -L system frameworks only)"
+    "windowsCheck": "passed (exit 0)",
+    "clippyStrict": "passed (exit 0, -D warnings)",
+    "cargoTestDebug": "passed (33 unit + 3 asr_smoke, 2 ignored)",
+    "cargoTestRelease": "passed (33 unit + 3 asr_smoke, 2 ignored)",
+    "codesignVerify": "passed (Authority=Dictor Local Signing, designated requirement bound to certificate leaf without CDHash)",
+    "otoolL": "only /System/Library/Frameworks and /usr/lib",
+    "runtimeLaunch": "passed (Dictor.app bundle launches and runs without tccd Accessibility loop)"
   },
-  "tasksCompleted": 7,
-  "tasksTotal": 7
+  "tasksCompleted": 5,
+  "tasksTotal": 5
 }

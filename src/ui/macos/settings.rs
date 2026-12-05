@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, unbounded};
 use objc2::rc::Retained;
@@ -16,10 +17,7 @@ use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
 
 use crate::audio::capture::{AudioInputDeviceInfo, list_input_devices};
 use crate::hotkey::binding::{HotkeyBinding, ModifierKey, TriggerMode, VK_ESCAPE, is_modifier_vk};
-use crate::hotkey::macos_tap::{
-    MacosEventTap, is_accessibility_trusted, open_accessibility_settings,
-    prompt_accessibility_permission,
-};
+use crate::hotkey::macos_tap::{MacosEventTap, open_accessibility_settings};
 use crate::storage::config::{LanguageMode, UserConfig};
 use crate::ui::macos::widgets::{
     DictorDropView, add_button, add_checkbox, add_label, add_popup, add_progress_bar, is_checked,
@@ -48,6 +46,7 @@ struct SettingsState {
     capture_peak_mods: BTreeSet<ModifierKey>,
     capture_any_key_down: bool,
     last_ax_trusted: Option<bool>,
+    last_ax_open_at: Option<Instant>,
     action_tx: Sender<SettingsAction>,
     wake: crate::ui::macos::WakeHandle,
 
@@ -89,6 +88,16 @@ define_class!(
             false
         }
 
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            let _ = MacosEventTap::refresh_trust();
+            if let Some(st_rc) = self.ivars().state.borrow().as_ref()
+                && let Ok(mut st) = st_rc.try_borrow_mut()
+            {
+                sync_ax_status(&mut st);
+            }
+        }
+
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             if let Some(st_rc) = self.ivars().state.borrow().as_ref()
@@ -106,13 +115,23 @@ define_class!(
     impl SettingsTarget {
         #[unsafe(method(onAxPermission:))]
         fn on_ax_permission(&self, _sender: &AnyObject) {
-            if !prompt_accessibility_permission() {
-                open_accessibility_settings();
-            }
+            let now = Instant::now();
+            let mut should_open = true;
             if let Some(st_rc) = self.ivars().state.borrow().as_ref()
                 && let Ok(mut st) = st_rc.try_borrow_mut()
             {
-                sync_ax_status(&mut st);
+                if let Some(prev) = st.last_ax_open_at
+                    && now.duration_since(prev) < Duration::from_millis(1500)
+                {
+                    should_open = false;
+                } else {
+                    st.last_ax_open_at = Some(now);
+                }
+            }
+            if should_open {
+                // Открываем только Системные настройки без параллельного системного алерта,
+                // чтобы не создавать конкурирующий двойной запрос доступа.
+                open_accessibility_settings();
             }
         }
 
@@ -471,6 +490,7 @@ impl SettingsWindow {
             capture_peak_mods: BTreeSet::new(),
             capture_any_key_down: false,
             last_ax_trusted: None,
+            last_ax_open_at: None,
             action_tx,
             wake,
             lbl_banner,
@@ -506,6 +526,7 @@ impl SettingsWindow {
     }
 
     pub fn show(&self, config: &UserConfig) {
+        let _ = MacosEventTap::refresh_trust();
         {
             let mut st = self.state.borrow_mut();
             st.config = config.clone();
@@ -643,7 +664,7 @@ fn reset_hotkey_labels(st: &SettingsState) {
 }
 
 fn sync_ax_status(st: &mut SettingsState) {
-    let trusted = is_accessibility_trusted();
+    let trusted = MacosEventTap::is_trusted_cached();
     if st.last_ax_trusted == Some(trusted) {
         return;
     }
@@ -657,7 +678,7 @@ fn sync_ax_status(st: &mut SettingsState) {
         st.btn_ax_open.setHidden(true);
     } else {
         st.lbl_ax_status.setStringValue(&NSString::from_str(
-            "Требуется «Универсальный доступ» (Accessibility) для горячей клавиши и вставки.",
+            "Нужен «Универсальный доступ». Если Диктор уже включён в списке — выкл./вкл. его там.",
         ));
         st.lbl_ax_status
             .setTextColor(Some(&NSColor::systemOrangeColor()));

@@ -1,14 +1,13 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFMachPort, CFRunLoop, CFString, kCFRunLoopCommonModes,
-    kCFRunLoopDefaultMode,
+    CFMachPort, CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
@@ -28,24 +27,11 @@ pub const DICTOR_INJECTED_TAG: i64 = 0x4449_4354_4F52; // "DICTOR"
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: Option<&CFDictionary>) -> bool;
-    static kAXTrustedCheckOptionPrompt: &'static CFString;
 }
 
-/// Проверяет наличие разрешения «Универсальный доступ» (Accessibility) в macOS.
+/// Проверяет наличие разрешения «Универсальный доступ» (Accessibility) в macOS без модальных диалогов.
 pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
-}
-
-/// Запрашивает у macOS системный диалог с переходом в «Универсальный доступ».
-pub fn prompt_accessibility_permission() -> bool {
-    unsafe {
-        let keys = [kAXTrustedCheckOptionPrompt as *const CFString as *const c_void];
-        let true_val = CFBoolean::new(true);
-        let vals = [(true_val as *const CFBoolean).cast::<c_void>()];
-        let dict = CFDictionary::new(None, keys.as_ptr().cast_mut(), vals.as_ptr().cast_mut(), 1, std::ptr::null(), std::ptr::null());
-        AXIsProcessTrustedWithOptions(dict.as_deref())
-    }
 }
 
 /// Открывает раздел «Универсальный доступ» в Системных настройках macOS.
@@ -57,6 +43,9 @@ pub fn open_accessibility_settings() {
 
 static HOOK_STATE: Mutex<Option<HookShared>> = Mutex::new(None);
 static ACTIVE_TAP_PORT: Mutex<Option<usize>> = Mutex::new(None);
+static AX_TRUSTED: AtomicBool = AtomicBool::new(false);
+static TAP_NEEDS_RESET: AtomicBool = AtomicBool::new(false);
+static TIMEOUT_STREAK: AtomicU32 = AtomicU32::new(0);
 
 struct HookShared {
     sm: HotkeyStateMachine,
@@ -89,6 +78,10 @@ impl MacosEventTap {
             });
         }
 
+        let _ = Self::refresh_trust();
+        TAP_NEEDS_RESET.store(false, Ordering::Release);
+        TIMEOUT_STREAK.store(0, Ordering::Release);
+
         let stop_flag = Arc::new(AtomicBool::new(false));
         let tap_stop = stop_flag.clone();
         let tap_thread = thread::Builder::new()
@@ -107,6 +100,18 @@ impl MacosEventTap {
             tap_thread: Some(tap_thread),
             tick_thread: Some(tick_thread),
         })
+    }
+
+    /// Возвращает последнее известное состояние доверия Accessibility без лишних IPC в `tccd`.
+    pub fn is_trusted_cached() -> bool {
+        AX_TRUSTED.load(Ordering::Acquire)
+    }
+
+    /// Обновляет и возвращает состояние доверия Accessibility.
+    pub fn refresh_trust() -> bool {
+        let trusted = is_accessibility_trusted();
+        AX_TRUSTED.store(trusted, Ordering::Release);
+        trusted
     }
 
     pub fn update_config(binding: HotkeyBinding, mode: TriggerMode, hold_threshold_ms: u32) {
@@ -174,6 +179,7 @@ impl MacosEventTap {
 impl Drop for MacosEventTap {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        TAP_NEEDS_RESET.store(true, Ordering::Release);
         if let Ok(mut guard) = HOOK_STATE.lock() {
             *guard = None;
         }
@@ -183,6 +189,16 @@ impl Drop for MacosEventTap {
         if let Some(j) = self.tap_thread.take() {
             let _ = j.join();
         }
+    }
+}
+
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+    let mut waited = Duration::ZERO;
+    let step = Duration::from_millis(250);
+    while waited < total && !stop.load(Ordering::Acquire) {
+        let chunk = (total - waited).min(step);
+        thread::sleep(chunk);
+        waited += chunk;
     }
 }
 
@@ -205,10 +221,18 @@ fn run_tick_loop(stop: Arc<AtomicBool>) {
 
 fn run_event_tap_loop(stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
-        if !is_accessibility_trusted() {
-            thread::sleep(Duration::from_millis(500));
-            continue;
+        if !AX_TRUSTED.load(Ordering::Acquire) {
+            sleep_interruptible(&stop, Duration::from_millis(1500));
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            if !MacosEventTap::refresh_trust() {
+                continue;
+            }
         }
+
+        TAP_NEEDS_RESET.store(false, Ordering::Release);
+        TIMEOUT_STREAK.store(0, Ordering::Release);
 
         let mask: CGEventMask = (1_u64 << CGEventType::KeyDown.0)
             | (1_u64 << CGEventType::KeyUp.0)
@@ -226,22 +250,25 @@ fn run_event_tap_loop(stop: Arc<AtomicBool>) {
         };
 
         let Some(port) = port else {
+            AX_TRUSTED.store(false, Ordering::Release);
             log_event(
                 LogLevel::Warn,
                 "hotkey",
-                "CGEventTapCreate returned null despite Accessibility trust",
+                "CGEventTapCreate returned null; waiting for Accessibility trust",
             );
-            thread::sleep(Duration::from_millis(500));
+            sleep_interruptible(&stop, Duration::from_millis(1000));
             continue;
         };
 
         let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
             log_event(LogLevel::Error, "hotkey", "CFMachPortCreateRunLoopSource failed");
-            thread::sleep(Duration::from_millis(500));
+            CFMachPort::invalidate(&port);
+            sleep_interruptible(&stop, Duration::from_millis(500));
             continue;
         };
         let Some(rl) = CFRunLoop::current() else {
-            thread::sleep(Duration::from_millis(500));
+            CFMachPort::invalidate(&port);
+            sleep_interruptible(&stop, Duration::from_millis(500));
             continue;
         };
 
@@ -252,17 +279,22 @@ fn run_event_tap_loop(stop: Arc<AtomicBool>) {
         rl.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
         CGEvent::tap_enable(&port, true);
 
-        while !stop.load(Ordering::Acquire) {
-            if !is_accessibility_trusted() {
-                break;
-            }
-            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.25, false);
+        // Активный цикл не опрашивает tccd на каждом тике; при отзыве прав
+        // macOS пришлёт TapDisabledByUserInput и выставит TAP_NEEDS_RESET.
+        while !stop.load(Ordering::Acquire) && !TAP_NEEDS_RESET.load(Ordering::Acquire) {
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.5, false);
         }
 
-        CGEvent::tap_enable(&port, false);
-        rl.remove_source(Some(&source), unsafe { kCFRunLoopCommonModes });
         if let Ok(mut slot) = ACTIVE_TAP_PORT.lock() {
             *slot = None;
+        }
+        CGEvent::tap_enable(&port, false);
+        rl.remove_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+        CFMachPort::invalidate(&port);
+
+        if TAP_NEEDS_RESET.swap(false, Ordering::AcqRel) && !stop.load(Ordering::Acquire) {
+            let _ = MacosEventTap::refresh_trust();
+            sleep_interruptible(&stop, Duration::from_millis(250));
         }
     }
 }
@@ -303,22 +335,37 @@ unsafe extern "C-unwind" fn cg_event_tap_callback(
 ) -> *mut CGEvent {
     let ev_ref = unsafe { event.as_ref() };
 
-    if event_type == CGEventType::TapDisabledByTimeout
-        || event_type == CGEventType::TapDisabledByUserInput
-    {
-        if let Ok(slot) = ACTIVE_TAP_PORT.lock()
-            && let Some(addr) = *slot
-        {
-            let port = unsafe { &*(addr as *const CFMachPort) };
-            CGEvent::tap_enable(port, true);
-        }
-        if let Ok(mut guard) = HOOK_STATE.lock()
+    if event_type == CGEventType::TapDisabledByUserInput {
+        if let Ok(mut guard) = HOOK_STATE.try_lock()
             && let Some(shared) = guard.as_mut()
         {
             shared.sm.reset_pressed_keys();
         }
+        TAP_NEEDS_RESET.store(true, Ordering::Release);
         return event.as_ptr();
     }
+
+    if event_type == CGEventType::TapDisabledByTimeout {
+        if let Ok(mut guard) = HOOK_STATE.try_lock()
+            && let Some(shared) = guard.as_mut()
+        {
+            shared.sm.reset_pressed_keys();
+        }
+        let streak = TIMEOUT_STREAK.fetch_add(1, Ordering::AcqRel) + 1;
+        if streak <= 3 {
+            if let Ok(slot) = ACTIVE_TAP_PORT.try_lock()
+                && let Some(addr) = *slot
+            {
+                let port = unsafe { &*(addr as *const CFMachPort) };
+                CGEvent::tap_enable(port, true);
+            }
+        } else {
+            TAP_NEEDS_RESET.store(true, Ordering::Release);
+        }
+        return event.as_ptr();
+    }
+
+    TIMEOUT_STREAK.store(0, Ordering::Release);
 
     let user_data = CGEvent::integer_value_field(Some(ev_ref), CGEventField::EventSourceUserData);
     let is_injected = user_data == DICTOR_INJECTED_TAG;
@@ -347,7 +394,7 @@ unsafe extern "C-unwind" fn cg_event_tap_callback(
     };
 
     let mut suppress = false;
-    if let Ok(mut guard) = HOOK_STATE.lock()
+    if let Ok(mut guard) = HOOK_STATE.try_lock()
         && let Some(shared) = guard.as_mut()
     {
         if let Some(cap_tx) = &shared.capture_tx {

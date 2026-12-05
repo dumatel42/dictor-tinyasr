@@ -302,7 +302,7 @@ impl AppCoordinator {
             ));
         }
         #[cfg(target_os = "macos")]
-        let needs_ax = !crate::hotkey::macos_tap::is_accessibility_trusted();
+        let needs_ax = !crate::hotkey::macos_tap::MacosEventTap::is_trusted_cached();
         #[cfg(not(target_os = "macos"))]
         let needs_ax = false;
 
