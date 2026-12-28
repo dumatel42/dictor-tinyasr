@@ -37,6 +37,7 @@ use crate::update::{
 };
 
 const HANDS_FREE_LIMIT: Duration = Duration::from_secs(15 * 60);
+const STORAGE_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy)]
@@ -172,6 +173,7 @@ pub(crate) struct AppCoordinator {
     update_status: UpdateStatus,
     pending_apply: Option<StagedUpdate>,
     last_auto_check_tick: Instant,
+    last_housekeeping_at: Instant,
 }
 
 impl AppCoordinator {
@@ -313,10 +315,12 @@ impl AppCoordinator {
             update_status: UpdateStatus::Idle,
             pending_apply: None,
             last_auto_check_tick: Instant::now(),
+            last_housekeeping_at: Instant::now(),
         })
     }
 
     pub(crate) fn on_startup(&mut self) {
+        self.run_storage_housekeeping();
         if self.recovered_draft {
             self.show_status(OverlayPhase::Notice(
                 "Черновик восстановлен в истории меню.".into(),
@@ -398,6 +402,53 @@ impl AppCoordinator {
                 )
             {
                 self.start_update_check(false);
+            }
+        }
+        if self.state == DictationState::Idle
+            && self.last_housekeeping_at.elapsed() >= STORAGE_HOUSEKEEPING_INTERVAL
+        {
+            self.run_storage_housekeeping();
+        }
+    }
+
+    fn run_storage_housekeeping(&mut self) {
+        self.last_housekeeping_at = Instant::now();
+        let exclude_stem = self
+            .active_recording
+            .as_ref()
+            .and_then(|recording| recording.stem());
+        match recordings::prune_expired_default_location(exclude_stem) {
+            Ok(removed) if removed > 0 => {
+                log_event(
+                    LogLevel::Info,
+                    "storage",
+                    format_args!("Pruned {removed} expired recording file(s) older than 7 days"),
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                log_event(
+                    LogLevel::Warn,
+                    "storage",
+                    format_args!("Failed to prune expired recordings: {err}"),
+                );
+            }
+        }
+        match crate::update::apply::prune_stale_staging_dirs() {
+            Ok(removed) if removed > 0 => {
+                log_event(
+                    LogLevel::Info,
+                    "update",
+                    format_args!("Pruned {removed} stale update staging dir(s)"),
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                log_event(
+                    LogLevel::Warn,
+                    "update",
+                    format_args!("Failed to prune stale update staging dirs: {err}"),
+                );
             }
         }
     }
@@ -1418,6 +1469,7 @@ mod win32_runner {
             update_status: UpdateStatus::Idle,
             pending_apply: None,
             last_auto_check_tick: Instant::now(),
+            last_housekeeping_at: Instant::now(),
         })
     }
 

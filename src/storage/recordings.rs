@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -10,10 +11,120 @@ use super::paths;
 const HEADER_BYTES: u64 = 44;
 const MAX_DATA_BYTES: u64 = (u32::MAX as u64 - 36) & !1;
 const SAMPLE_RATE: u32 = 16_000;
+pub const RECORDING_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub fn folder() -> io::Result<PathBuf> {
     Ok(paths::app_data_dir()?.join("Recordings"))
+}
+
+fn recording_stem(file_name: &str) -> Option<&str> {
+    if !file_name.starts_with("dictation-") {
+        return None;
+    }
+    file_name.split('.').next().filter(|s| !s.is_empty())
+}
+
+#[derive(Default)]
+struct RecordingGroup {
+    newest_mtime: Option<SystemTime>,
+    has_unreadable_mtime: bool,
+    wav_path: Option<PathBuf>,
+    other_paths: Vec<PathBuf>,
+}
+
+/// Удаляет устаревшие файлы записей (`dictation-*`) старше 7 дней в каталоге по умолчанию.
+pub fn prune_expired_default_location(exclude_stem: Option<&str>) -> io::Result<usize> {
+    let dir = folder()?;
+    prune_expired_in(&dir, SystemTime::now(), RECORDING_RETENTION, exclude_stem)
+}
+
+/// Удаляет группы файлов `dictation-*`, чей самый свежий файл в группе старше `max_age`.
+pub fn prune_expired_in(
+    dir: &Path,
+    now: SystemTime,
+    max_age: Duration,
+    exclude_stem: Option<&str>,
+) -> io::Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+
+    let mut groups: HashMap<String, RecordingGroup> = HashMap::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(stem) = recording_stem(name_str) else {
+            continue;
+        };
+        if exclude_stem == Some(stem) {
+            continue;
+        }
+
+        let path = entry.path();
+        let group = groups.entry(stem.to_string()).or_default();
+        match entry
+            .metadata()
+            .and_then(|meta| meta.modified().or_else(|_| meta.created()))
+        {
+            Ok(mtime) => {
+                group.newest_mtime = Some(match group.newest_mtime {
+                    Some(prev) => prev.max(mtime),
+                    None => mtime,
+                });
+            }
+            Err(_) => {
+                group.has_unreadable_mtime = true;
+            }
+        }
+
+        if path.extension().is_some_and(|ext| ext == "wav") {
+            group.wav_path = Some(path);
+        } else {
+            group.other_paths.push(path);
+        }
+    }
+
+    let mut removed = 0usize;
+    for group in groups.into_values() {
+        if group.has_unreadable_mtime {
+            continue;
+        }
+        let Some(newest) = group.newest_mtime else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(newest) else {
+            continue;
+        };
+        if age <= max_age {
+            continue;
+        }
+
+        // Удаляем сначала WAV, чтобы при ошибке доступа не удалить только .txt
+        // и не оставить старую запись в статусе «незавершённой» для восстановления.
+        if let Some(wav_path) = group.wav_path {
+            match fs::remove_file(&wav_path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => continue,
+            }
+        }
+        for path in group.other_paths {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+
+    Ok(removed)
 }
 
 pub struct Recording {
@@ -43,6 +154,10 @@ impl Recording {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn stem(&self) -> Option<&str> {
+        recording_stem(self.path.file_name()?.to_str()?)
     }
 
     pub fn save_text(&self, text: &str) -> io::Result<()> {
@@ -272,5 +387,66 @@ mod tests {
         );
         drop(reader);
         fs::remove_file(&recording.path).unwrap();
+    }
+
+    #[test]
+    fn prunes_only_expired_recording_groups() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyasr-prune-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let now = SystemTime::now();
+        let eight_days_ago = now - Duration::from_secs(8 * 24 * 60 * 60);
+        let six_days_ago = now - Duration::from_secs(6 * 24 * 60 * 60);
+
+        let write_with_mtime = |name: &str, mtime: SystemTime| {
+            let path = dir.join(name);
+            let file = File::create(&path).unwrap();
+            file.set_modified(mtime).unwrap();
+            path
+        };
+
+        // 1. Устаревшая завершённая запись (8 дней): вся группа должна удалиться.
+        let old_wav = write_with_mtime("dictation-100-1-000000.wav", eight_days_ago);
+        let old_txt = write_with_mtime("dictation-100-1-000000.txt", eight_days_ago);
+        let old_partial = write_with_mtime("dictation-100-1-000000.partial.txt", eight_days_ago);
+        let old_status = write_with_mtime("dictation-100-1-000000.status.txt", eight_days_ago);
+
+        // 2. Устаревшая запись без txt (8 дней): тоже удаляется.
+        let old_orphan = write_with_mtime("dictation-101-1-000001.wav", eight_days_ago);
+
+        // 3. Группа со старым WAV, но свежим txt (6 дней): сохраняется целиком.
+        let mixed_wav = write_with_mtime("dictation-102-1-000002.wav", eight_days_ago);
+        let mixed_txt = write_with_mtime("dictation-102-1-000002.txt", six_days_ago);
+
+        // 4. Активная исключённая запись, даже если старая: сохраняется.
+        let excluded = write_with_mtime("dictation-103-1-000003.wav", eight_days_ago);
+
+        // 5. Пользовательский файл не от Диктора: никогда не удаляется.
+        let custom = write_with_mtime("personal-note.wav", eight_days_ago);
+
+        let removed = prune_expired_in(
+            &dir,
+            now,
+            RECORDING_RETENTION,
+            Some("dictation-103-1-000003"),
+        )
+        .unwrap();
+
+        assert_eq!(removed, 5);
+        assert!(!old_wav.exists());
+        assert!(!old_txt.exists());
+        assert!(!old_partial.exists());
+        assert!(!old_status.exists());
+        assert!(!old_orphan.exists());
+        assert!(mixed_wav.exists());
+        assert!(mixed_txt.exists());
+        assert!(excluded.exists());
+        assert!(custom.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

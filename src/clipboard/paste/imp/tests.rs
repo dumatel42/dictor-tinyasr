@@ -32,7 +32,7 @@ fn only_known_memory_formats_are_duplicated() {
 
 fn check_unicode(inputs: &[INPUT], text: &str) {
     assert_eq!(inputs.len(), text.encode_utf16().count() * 2);
-    for (pair, unit) in inputs.chunks_exact(2).zip(text.encode_utf16()) {
+    for (pair, unit) in inputs.as_chunks::<2>().0.iter().zip(text.encode_utf16()) {
         let [down, up] = unsafe { [pair[0].Anonymous.ki, pair[1].Anonymous.ki] };
         assert_eq!((down.wVk.0, up.wVk.0), (0, 0));
         assert_eq!((down.wScan, up.wScan), (unit, unit));

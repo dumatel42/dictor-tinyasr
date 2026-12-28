@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use tinyasr_desktop::storage::config::UserConfig;
 use tinyasr_desktop::storage::paths;
 use tinyasr_desktop::update::apply::{
-    apply_and_verify_with_launcher, cleanup_artifacts, is_dir_writable, swap_file_with_backup,
+    apply_and_verify_with_launcher, cleanup_artifacts, is_dir_writable,
+    prune_stale_staging_dirs_in, swap_file_with_backup,
 };
 use tinyasr_desktop::update::{
     ReleaseTarget, SemVer, UpdateCliMode, UpdateStatus, build_release_target, is_check_due,
@@ -175,6 +176,39 @@ fn update_policy_and_ui_status_contracts_hold() {
         UpdateCliMode::Normal
     );
     assert!(parse_cli_mode(&["dictor".into(), "--apply-update".into()]).is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn prunes_only_stale_foreign_update_staging_dirs() {
+    use std::time::Duration;
+
+    let root = unique_temp_dir("prune_staging");
+    let stale = root.join("dictor-update-999999-1");
+    let own = root.join(format!("dictor-update-{}-1", std::process::id()));
+    let unrelated = root.join("other-temp-dir");
+    fs::create_dir_all(&stale).unwrap();
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(stale.join("payload.tmp"), b"abc").unwrap();
+
+    let mtime = fs::metadata(&stale).unwrap().modified().unwrap();
+    let one_hour = Duration::from_secs(3600);
+
+    // Пока каталог свежий — ничего не удаляется.
+    let removed_fresh =
+        prune_stale_staging_dirs_in(&root, mtime + Duration::from_secs(60), one_hour).unwrap();
+    assert_eq!(removed_fresh, 0);
+    assert!(stale.exists());
+
+    // После истечения срока удаляется только чужой dictor-update-*, свой и посторонний сохраняются.
+    let removed_stale =
+        prune_stale_staging_dirs_in(&root, mtime + Duration::from_secs(7200), one_hour).unwrap();
+    assert_eq!(removed_stale, 1);
+    assert!(!stale.exists());
+    assert!(own.exists());
+    assert!(unrelated.exists());
 
     let _ = fs::remove_dir_all(&root);
 }

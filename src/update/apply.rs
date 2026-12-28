@@ -19,6 +19,8 @@ use crate::update::{ApplyArgs, CleanupArgs, ReleaseTarget, StagedUpdate, parse_s
 #[cfg(target_os = "macos")]
 use crate::update::is_macos_readonly_or_translocated;
 
+const STALE_STAGING_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Результат запуска процесса применения обновления.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyLaunchOutcome {
@@ -272,6 +274,59 @@ pub fn cleanup_artifacts(bak_path: &Path, staging_dir: &Path) {
             fs::remove_dir_all(staging_dir)
         });
     }
+}
+
+/// Удаляет осиротевшие временные каталоги обновлений `dictor-update-*` старше 24 часов.
+pub fn prune_stale_staging_dirs() -> io::Result<usize> {
+    prune_stale_staging_dirs_in(
+        &std::env::temp_dir(),
+        std::time::SystemTime::now(),
+        STALE_STAGING_MAX_AGE,
+    )
+}
+
+/// Удаляет каталоги `dictor-update-*` в `temp_dir` (кроме текущего процесса) старше `max_age`.
+pub fn prune_stale_staging_dirs_in(
+    temp_dir: &Path,
+    now: std::time::SystemTime,
+    max_age: Duration,
+) -> io::Result<usize> {
+    let entries = match fs::read_dir(temp_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    let own_prefix = format!("dictor-update-{}-", std::process::id());
+    let mut removed = 0usize;
+
+    for entry in entries {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("dictor-update-") || name_str.starts_with(&own_prefix) {
+            continue;
+        }
+        let Ok(mtime) = entry
+            .metadata()
+            .and_then(|meta| meta.modified().or_else(|_| meta.created()))
+        else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(mtime) else {
+            continue;
+        };
+        if age > max_age && fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+
+    Ok(removed)
 }
 
 fn retry_io<F>(attempts: usize, delay: Duration, mut op: F) -> io::Result<()>

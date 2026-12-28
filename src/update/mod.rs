@@ -12,7 +12,7 @@ use crossbeam_channel::{Sender, unbounded};
 use crate::storage::logger::{LogLevel, log_event};
 use crate::storage::paths;
 
-pub const REPO_URL: &str = "https://github.com/sefga/dictor-tinyasr";
+pub const REPO_URL: &str = "https://github.com/dumatel42/dictor-tinyasr";
 pub const CHECK_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Тройка стабильной семантической версии `MAJOR.MINOR.PATCH`.
